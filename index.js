@@ -275,12 +275,14 @@ vulns.sort((a, b) => b.status - a.status || SEV[a.severity] - SEV[b.severity]);
 const STATUS = ['not-reachable', 'imported', 'called'];
 const fixText = (v) => !v.fixAvailable ? null : v.fixAvailable === true ? 'npm audit fix' : `upgrade ${v.fixAvailable.name} to ${v.fixAvailable.version}`;
 const count = (s) => vulns.filter((v) => v.status === s).length;
+// npm audit also lists packages with no advisory of their own that only depend on a vulnerable one
+const auditTotal = Object.keys(report.vulnerabilities || {}).length, dependents = auditTotal - vulns.length;
 const exitCode = count(2) || count(1) ? 1 : 0;
 
 // 5a. JSON report
 if (process.argv.includes('--json')) {
   console.log(JSON.stringify({
-    summary: { vulnerable: vulns.length, called: count(2), imported: count(1), notReachable: count(0) },
+    summary: { vulnerable: vulns.length, called: count(2), imported: count(1), notReachable: count(0), dependentsOnly: dependents, npmAuditTotal: auditTotal },
     packages: vulns.map((v) => ({
       name: v.name, severity: v.severity, vulnerableRange: v.range, status: STATUS[v.status],
       importPath: v.chain || null, fix: fixText(v), calls: v.calls,
@@ -317,5 +319,6 @@ for (const v of vulns) {
   if (fix) console.log(`  fix    ${fix}`);
 }
 console.log(`\n${vulns.length} vulnerable packages: ${color('1;31', `${count(2)} called`)}, ${color('1;33', `${count(1)} imported`)}, ${count(0)} not reachable`);
+if (dependents > 0) console.log(dim(`npm audit shows ${auditTotal}: these ${vulns.length} plus ${dependents} that only depend on them and clear up once these are fixed.`));
 if (count(2)) console.log(dim('Calls come from a static call graph and can over-report. Check a path before acting on it.'));
 process.exit(exitCode);

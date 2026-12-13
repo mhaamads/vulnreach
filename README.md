@@ -41,6 +41,18 @@ NOT REACHABLE  minimist  critical  1.0.0 - 1.2.5
 
 Most audit warnings don't affect your app. The package is never loaded, only your build tools use it, or your code never calls the vulnerable function. vulnreach sorts them so you fix what matters first, and shows the exact file and line as proof.
 
+### Why the count is lower than `npm audit`
+
+`npm audit` counts every package on the way to a vulnerability. vulnreach counts only the packages that have the vulnerable code.
+
+```
+npm audit:  16 vulnerabilities
+vulnreach:   4 vulnerable packages
+             npm audit shows 16: these 4 plus 12 that only depend on them
+```
+
+The 12 have no bug of their own. They are flagged because they load one of the 4, and they clear up once the 4 are fixed.
+
 ## How it works
 
 1. Gets the vulnerabilities from `npm audit`.

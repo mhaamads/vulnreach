@@ -52,24 +52,23 @@ function resolvePkg(name, fromDir) {
   }
 }
 
-const reached = new Map(); // "node_modules/a/node_modules/b" -> import chain
-const topOf = new Map();   // same key -> the top-level package your code imports to get there
-const importersOf = new Map(); // top-level package key -> your files that import it
-const queue = [];
-function scan(file, chain, top) {
+// Test files and build/lint config don't ship with your app
+const TEST = /(^|\/)(__tests__|__mocks__|tests?|spec|e2e|cypress)\/|\.(spec|test|cy|stories)\.[cm]?[jt]sx?$/;
+const TOOLING = /(^|\/)([^/]*\.config|\.[^/]*rc)\.[cm]?[jt]s$/;
+// Package graph: which installed packages import which, and which of your files import each package directly
+const edges = new Map();       // package key -> Set(package keys it imports)
+const importersOf = new Map(); // package key -> Set(your files that import it directly)
+const add = (m, k, v) => (m.get(k) ?? m.set(k, new Set()).get(k)).add(v);
+const queue = [], scanned = new Set();
+function scan(file, fromPkg) {
   for (const m of read(file).matchAll(RE)) {
     const spec = m[1] || m[2] || m[3];
     if (/^[./#]/.test(spec) || spec.startsWith('node:') || BUILTIN.has(spec) || BUILTIN.has(pkgName(spec))) continue;
-    const name = pkgName(spec);
-    const dir = resolvePkg(name, dirname(file));
+    const dir = resolvePkg(pkgName(spec), dirname(file));
     if (!dir) continue;
-    const k = key(dir), t = top ?? k;
-    if (!top) (importersOf.get(k) ?? importersOf.set(k, new Set()).get(k)).add(file);
-    if (reached.has(k)) continue;
-    const c = [...chain, name];
-    reached.set(k, c);
-    topOf.set(k, t);
-    queue.push([dir, c, t]);
+    const k = key(dir);
+    if (fromPkg) add(edges, fromPkg, k); else add(importersOf, k, file);
+    if (!scanned.has(k)) { scanned.add(k); queue.push(dir); }
   }
 }
 // Your source files: git's view (respects .gitignore, so dist/ and build output are skipped), else a plain walk
@@ -77,8 +76,31 @@ const git = spawnSync('git', ['ls-files', '-co', '--exclude-standard', '-z'], { 
 const sourceFiles = git.status === 0
   ? git.stdout.split('\0').filter((f) => f && EXT.has(extname(f)) && !f.endsWith('.d.ts') && !f.includes('node_modules/')).map((f) => join(root, f)).filter(existsSync)
   : [...files(root)];
-for (const f of sourceFiles) scan(f, [key(f)]);
-while (queue.length) { const [dir, c, t] = queue.shift(); for (const f of files(dir)) scan(f, c, t); }
+for (const f of sourceFiles) scan(f, null);
+while (queue.length) { // a package's own tests (shipped by mistake) never run in your app
+  const dir = queue.shift();
+  for (const f of files(dir)) if (!TEST.test(posix(relative(dir, f)))) scan(f, key(dir));
+}
+
+// Each of your files is app code, a test, or build/lint config (tests and config don't ship with your app)
+const kind = (f) => (TOOLING.test(key(f)) ? 'config' : TEST.test(key(f)) ? 'test' : 'app');
+// Walk the graph from every package your files import, app code first, so the path shown is an app path when one exists
+const reached = new Map(); // package key -> import chain [your file, package, ..., package]
+const usedBy = new Map();  // package key -> Set(your files whose imports lead to it)
+const label = (k) => k.split('node_modules/').pop();
+for (const want of ['app', 'test', 'config']) {
+  for (const [top, fs] of importersOf) {
+    const mine = [...fs].filter((f) => kind(f) === want);
+    if (!mine.length) continue;
+    const seen = new Set([top]), q = [[top, [key(mine[0]), label(top)]]];
+    while (q.length) {
+      const [k, chain] = q.shift();
+      for (const f of mine) add(usedBy, k, f);
+      if (!reached.has(k)) reached.set(k, chain);
+      for (const d of edges.get(k) || []) if (!seen.has(d)) { seen.add(d); q.push([d, [...chain, label(d)]]); }
+    }
+  }
+}
 
 // 3. Vulnerable functions, from the commits that fixed each advisory
 // Cache: a commit never changes, so its result is kept forever; an advisory can gain references, so 7 days.
@@ -157,14 +179,16 @@ function scriptOnly(src) { // blank everything outside <script> blocks, keeping 
   }
   return lines.join('\n');
 }
-// Build/lint config files run on your machine, not in the app you ship
-const TOOLING = /(^|\/)([^/]*\.config|\.[^/]*rc)\.[cm]?[jt]s$/;
+// Only your app files are analyzed; a package reached only from tests or config can't run in production
 const toAnalyze = [];
 for (const v of vulns) {
-  if (!v.node || !v.advisories.some((a) => a.targets?.length)) continue;
-  v.entries = [...(importersOf.get(topOf.get(v.node)) || [])];
-  if (v.entries.every((f) => TOOLING.test(key(f)))) v.tooling = v.entries.map(key);
-  else toAnalyze.push(v);
+  if (!v.node) continue;
+  const users = [...(usedBy.get(v.node) || [])];
+  v.entries = users.filter((f) => kind(f) === 'app');
+  if (!v.entries.length) {
+    const tests = users.filter((f) => kind(f) === 'test'), config = users.filter((f) => kind(f) === 'config').map(key);
+    v.tooling = [...config, ...(tests.length ? [`${tests.length} test file${tests.length > 1 ? 's' : ''}`] : [])].join(', ');
+  } else if (v.advisories.some((a) => a.targets?.length)) toAnalyze.push(v);
 }
 if (toAnalyze.length) {
   const tmp = mkdtempSync(join(tmpdir(), 'vulnreach-'));
@@ -237,10 +261,10 @@ for (const v of vulns) {
         site.functions = [...new Set([...site.functions, ...c.functions])];
       }
     }
-    if (a.status === 1) a.reason = a.commits === null ? 'could not read the advisory (set GITHUB_TOKEN or log in with `gh`)'
+    if (a.status === 1) a.reason = v.tooling ? `only used by ${v.tooling}, not your app code`
+      : a.commits === null ? 'could not read the advisory (set GITHUB_TOKEN or log in with `gh`)'
       : !a.commits.length ? 'no fix commit linked, so the vulnerable function is unknown'
       : !fns.length ? 'the fixed functions were not found in your installed version'
-      : v.tooling ? `only used by ${v.tooling.join(', ')}, not your app code`
       : v.jellyError ? `call analysis failed: ${v.jellyError}`
       : `${fns.map((f) => `${f}()`).join(', ')} never called`;
   }
@@ -281,10 +305,13 @@ for (const v of vulns) {
     console.log(`  ${i ? '      ' : color(31, 'calls ')} ${c.file}:${c.line}${c.via.length ? dim(` → ${c.via.join(' → ')}`) : ''} → ${c.functions.map((f) => `${f}()`).join(', ')}`);
   }
   if (v.calls.length > 5) console.log(dim(`         +${v.calls.length - 5} more call sites (see --json)`));
+  const reasons = new Set(v.advisories.map((a) => a.reason));
+  const shared = reasons.size === 1 && v.advisories[0].reason;
+  if (shared && v.status) console.log(`  note   ${dim(shared)}`);
   for (const a of v.advisories) {
     const id = String(a.url).split('/').pop();
     console.log(`  ${a.status === 2 ? color(31, '●') : dim('○')} ${dim(id)}  ${a.title}`);
-    if (a.reason && v.status) console.log(dim(`                         ${a.reason}`));
+    if (a.reason && v.status && !shared) console.log(dim(`                         ${a.reason}`));
   }
   const fix = fixText(v);
   if (fix) console.log(`  fix    ${fix}`);

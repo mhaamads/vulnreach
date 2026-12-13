@@ -25,7 +25,8 @@ const checks = [
   [pkg('lodash').status === 'called', 'lodash is called'],
   [call('lodash', 5, 'template'), 'direct call: _.template at src/app.js:5'],
   [(pkg('qs').calls || []).some((c) => c.line === 11 && c.via.includes('body-parser')), 'indirect call: src/app.js:11 → body-parser → qs'],
-  [pkg('minimist').status === 'not-reachable', 'minimist is installed but never imported'],
+  [pkg('qs').status === 'called' && pkg('qs').importPath[0] === 'src/app.js', 'qs found through the app, though a config file imports it first'],
+  [pkg('minimist').status === 'imported' && /only used by 1 test file/.test(pkg('minimist').advisories[0].reason), 'minimist only used by a test file'],
   [report.summary.called === 3, 'summary counts 3 called packages'],
   [r.status === 1, 'exit code is 1 when something is called'],
 ];

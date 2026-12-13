@@ -1,7 +1,7 @@
 // End-to-end self-check: runs vulnreach on a fixture with known vulnerable packages.
 // Needs network (npm registry + GitHub). Run: npm test
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, copyFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
@@ -10,21 +10,25 @@ const here = dirname(fileURLToPath(import.meta.url));
 const fixture = join(here, 'fixture');
 const run = (cmd, args) => spawnSync(cmd, args, { cwd: fixture, encoding: 'utf8', shell: process.platform === 'win32' });
 
+// The fixture's manifests are stored under other names so GitHub doesn't raise Dependabot alerts
+// for packages that are vulnerable on purpose.
+copyFileSync(join(fixture, 'fixture.package.json'), join(fixture, 'package.json'));
+copyFileSync(join(fixture, 'fixture.package-lock.json'), join(fixture, 'package-lock.json'));
 if (!existsSync(join(fixture, 'node_modules'))) assert.equal(run('npm', ['ci', '--no-audit', '--no-fund']).status, 0, 'npm ci failed');
-const r = run(process.execPath, [join(here, '..', 'index.js'), '--no-cache']);
-const out = r.stdout;
+const r = run(process.execPath, [join(here, '..', 'index.js'), '--no-cache', '--json']);
+let report;
+try { report = JSON.parse(r.stdout); } catch { console.log('FAIL --json output is not JSON\n' + r.stdout + r.stderr); process.exit(1); }
+const pkg = (n) => report.packages.find((p) => p.name === n) || {};
+const call = (n, line, fn) => (pkg(n).calls || []).some((c) => c.file === 'src/app.js' && c.line === line && c.functions.includes(fn));
 
-const expect = [
-  [/CALLED\s+HIGH\s+lodash/, 'lodash is called'],
-  [/src\/app\.js:5 → template\(\)/, 'direct call: _.template at line 5'],
-  [/src\/app\.js:11 → via body-parser → qs → parse\w+\(\)/, 'indirect call: body-parser → qs at line 11'],
-  [/NOT REACHABLE\s+CRITICAL minimist/, 'minimist is installed but never imported'],
+const checks = [
+  [pkg('lodash').status === 'called', 'lodash is called'],
+  [call('lodash', 5, 'template'), 'direct call: _.template at src/app.js:5'],
+  [(pkg('qs').calls || []).some((c) => c.line === 11 && c.via.includes('body-parser')), 'indirect call: src/app.js:11 → body-parser → qs'],
+  [pkg('minimist').status === 'not-reachable', 'minimist is installed but never imported'],
+  [report.summary.called === 3, 'summary counts 3 called packages'],
+  [r.status === 1, 'exit code is 1 when something is called'],
 ];
 let failed = 0;
-for (const [re, what] of expect) {
-  const ok = re.test(out);
-  console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}`);
-  if (!ok) failed++;
-}
-if (r.status !== 1) { console.log(`FAIL exit code is 1 when something is called (got ${r.status})`); failed++; } else console.log('ok   exit code is 1');
-if (failed) { console.log('\n--- output ---\n' + out + r.stderr); process.exit(1); }
+for (const [ok, what] of checks) { console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}`); if (!ok) failed++; }
+if (failed) { console.log('\n--- output ---\n' + r.stdout + r.stderr); process.exit(1); }

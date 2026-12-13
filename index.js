@@ -208,55 +208,87 @@ if (toAnalyze.length) {
   }
   rmSync(tmp, { recursive: true, force: true });
 }
-// One line per call site in your code: where you call it -> packages it passes through -> vulnerable function
+// Turn call stacks into call sites: your file:line -> packages passed through -> vulnerable functions
 const realFile = (f) => { // map mirror paths back to your files
   const abs = resolve(root, f);
   if (!mirrorDir || !abs.startsWith(mirrorDir + sep)) return abs;
   const back = join(root, relative(mirrorDir, abs));
   return /\.(vue|svelte)\.ts$/.test(back) ? back.slice(0, -3) : back;
 };
-const loc = (s) => `${key(realFile(s.sourceLocation.filename))}:${s.sourceLocation.start.line}`;
 const srcLine = (fr) => read(realFile(fr.sourceLocation.filename)).split('\n')[fr.sourceLocation.start.line - 1] || '';
-for (const v of vulns) for (const a of v.advisories) {
-  if (a.status !== 2) continue;
-  a.sites = new Map();
-  const fns = [...new Set(a.targets.map((t) => t.name))].join('/');
-  for (const st of [...a.stacks].sort((x, y) => x.length - y.length)) {
-    if (/\brequire\s*\(|^\s*import\b/.test(srcLine(st[0]))) continue; // loading a module is not calling it
-    const via = [...new Set(st.slice(1).map((fr) => fr.package))].filter((p) => p !== st[0].package);
-    if (!a.sites.has(loc(st[0]))) a.sites.set(loc(st[0]), `${loc(st[0])} → ${via.length ? color(90, `via ${via.join(' → ')} → `) : ''}${fns}()`);
-  }
-  if (!a.sites.size) a.status = 1; // only reached by loading the module
-}
-for (const v of vulns) v.status = Math.max(...v.advisories.map((a) => a.status));
-vulns.sort((a, b) => b.status - a.status || SEV[a.severity] - SEV[b.severity]);
-
-// 5. Report
-if (!vulns.length) { console.log(color(32, 'No known vulnerabilities.')); process.exit(0); }
-const LABEL = [color(90, 'NOT REACHABLE'), color('1;33', 'IMPORTED     '), color('1;31', 'CALLED       ')];
 for (const v of vulns) {
-  console.log(`\n${LABEL[v.status]}  ${v.severity.toUpperCase().padEnd(8)} ${color(1, v.name)}  (vulnerable: ${v.range})`);
-  console.log(v.chain ? `  imported via: ${v.chain.join(' → ')}` : '  installed, but nothing in your code imports it');
+  const sites = new Map(); // "file:line" -> { file, line, via, functions }
   for (const a of v.advisories) {
-    console.log(`  - ${a.title}  ${color(90, a.url)}`);
     const fns = [...new Set((a.targets || []).map((t) => t.name))];
+    a.calls = [];
     if (a.status === 2) {
-      const sites = a.sites;
-      for (const line of [...sites.values()].slice(0, 5)) console.log(`      ${color(31, 'vulnerable call:')} ${line}`);
-      if (sites.size > 5) console.log(color(90, `      (+${sites.size - 5} more call sites)`));
-    } else if (a.status === 1) {
-      const why = a.commits === null ? 'could not read advisory (set GITHUB_TOKEN or log in with `gh`)'
-        : !a.commits.length ? 'advisory links no fix commit, function unknown'
-        : !fns.length ? 'functions changed by the fix were not found in your installed version'
-        : v.tooling ? `only reached from build/lint config (${v.tooling.join(', ')}), not your app code; call analysis skipped`
-        : v.jellyError ? `call analysis failed: ${v.jellyError}`
-        : `${fns.join(', ')}() never called`;
-      console.log(color(90, `      ${why}`));
+      const seen = new Map();
+      for (const st of [...a.stacks].sort((x, y) => x.length - y.length)) {
+        if (/\brequire\s*\(|^\s*import\b/.test(srcLine(st[0]))) continue; // loading a module is not calling it
+        const file = key(realFile(st[0].sourceLocation.filename)), line = st[0].sourceLocation.start.line, k = `${file}:${line}`;
+        if (seen.has(k)) continue;
+        const via = [...new Set(st.slice(1).map((fr) => fr.package))].filter((p) => p !== st[0].package && p !== v.name);
+        seen.set(k, { file, line, via, functions: fns });
+      }
+      a.calls = [...seen.values()];
+      if (!a.calls.length) a.status = 1; // only reached by loading the module
+      for (const c of a.calls) {
+        const k = `${c.file}:${c.line}`, site = sites.get(k) ?? sites.set(k, { ...c, functions: [] }).get(k);
+        site.functions = [...new Set([...site.functions, ...c.functions])];
+      }
     }
+    if (a.status === 1) a.reason = a.commits === null ? 'could not read the advisory (set GITHUB_TOKEN or log in with `gh`)'
+      : !a.commits.length ? 'no fix commit linked, so the vulnerable function is unknown'
+      : !fns.length ? 'the fixed functions were not found in your installed version'
+      : v.tooling ? `only used by ${v.tooling.join(', ')}, not your app code`
+      : v.jellyError ? `call analysis failed: ${v.jellyError}`
+      : `${fns.map((f) => `${f}()`).join(', ')} never called`;
   }
-  if (v.fixAvailable) console.log(`  fix: ${v.fixAvailable === true ? 'npm audit fix' : `upgrade ${v.fixAvailable.name} to ${v.fixAvailable.version}`}`);
+  v.calls = [...sites.values()];
+  v.status = Math.max(...v.advisories.map((a) => a.status));
 }
+vulns.sort((a, b) => b.status - a.status || SEV[a.severity] - SEV[b.severity]);
+const STATUS = ['not-reachable', 'imported', 'called'];
+const fixText = (v) => !v.fixAvailable ? null : v.fixAvailable === true ? 'npm audit fix' : `upgrade ${v.fixAvailable.name} to ${v.fixAvailable.version}`;
 const count = (s) => vulns.filter((v) => v.status === s).length;
-console.log(`\n${vulns.length} vulnerable packages: ${color('1;31', `${count(2)} with vulnerable calls`)}, ${color('1;33', `${count(1)} imported`)}, ${count(0)} not reachable.`);
-if (count(2)) console.log(color(90, 'Call paths come from a static call graph (Jelly). It can over-report through generic helpers, so check a path before acting on it.'));
-process.exit(count(2) || count(1) ? 1 : 0);
+const exitCode = count(2) || count(1) ? 1 : 0;
+
+// 5a. JSON report
+if (process.argv.includes('--json')) {
+  console.log(JSON.stringify({
+    summary: { vulnerable: vulns.length, called: count(2), imported: count(1), notReachable: count(0) },
+    packages: vulns.map((v) => ({
+      name: v.name, severity: v.severity, vulnerableRange: v.range, status: STATUS[v.status],
+      importPath: v.chain || null, fix: fixText(v), calls: v.calls,
+      advisories: v.advisories.map((a) => ({
+        id: String(a.url).split('/').pop(), title: a.title, url: a.url, severity: a.severity,
+        status: STATUS[a.status], ...(a.reason && { reason: a.reason }), calls: a.calls,
+      })),
+    })),
+  }, null, 2));
+  process.exit(exitCode);
+}
+
+// 5b. Text report
+if (!vulns.length) { console.log(color(32, 'No known vulnerabilities.')); process.exit(0); }
+const LABEL = [color(90, 'NOT REACHABLE'), color('1;33', 'IMPORTED'), color('1;31', 'CALLED')];
+const SEVC = { critical: '1;31', high: 31, moderate: 33, low: 90, info: 90 };
+const dim = (s) => color(90, s);
+for (const v of vulns) {
+  console.log(`\n${LABEL[v.status]}  ${color(1, v.name)}  ${color(SEVC[v.severity], v.severity)}  ${dim(v.range)}`);
+  console.log(`  path   ${v.chain ? v.chain.join(' → ') : dim('nothing in your code imports it')}`);
+  for (const [i, c] of v.calls.slice(0, 5).entries()) {
+    console.log(`  ${i ? '      ' : color(31, 'calls ')} ${c.file}:${c.line}${c.via.length ? dim(` → ${c.via.join(' → ')}`) : ''} → ${c.functions.map((f) => `${f}()`).join(', ')}`);
+  }
+  if (v.calls.length > 5) console.log(dim(`         +${v.calls.length - 5} more call sites (see --json)`));
+  for (const a of v.advisories) {
+    const id = String(a.url).split('/').pop();
+    console.log(`  ${a.status === 2 ? color(31, '●') : dim('○')} ${dim(id)}  ${a.title}`);
+    if (a.reason && v.status) console.log(dim(`                         ${a.reason}`));
+  }
+  const fix = fixText(v);
+  if (fix) console.log(`  fix    ${fix}`);
+}
+console.log(`\n${vulns.length} vulnerable packages: ${color('1;31', `${count(2)} called`)}, ${color('1;33', `${count(1)} imported`)}, ${count(0)} not reachable`);
+if (count(2)) console.log(dim('Calls come from a static call graph and can over-report. Check a path before acting on it.'));
+process.exit(exitCode);

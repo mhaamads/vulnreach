@@ -1,1 +1,3 @@
 node_modules
+test/fixture/package.json
+test/fixture/package-lock.json

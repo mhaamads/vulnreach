@@ -1,0 +1,40 @@
+{
+  "name": "vulnreach",
+  "version": "0.2.0",
+  "description": "Lists npm vulnerabilities and whether your code actually calls the vulnerable functions",
+  "type": "module",
+  "bin": {
+    "vulnreach": "index.js"
+  },
+  "files": [
+    "index.js",
+    "fixdiff.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@babel/parser": "^7.26.0",
+    "@cs-au-dk/jelly": "^0.13.0"
+  },
+  "license": "MIT",
+  "scripts": {
+    "test": "node test/selfcheck.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mhaamads/vulnreach.git"
+  },
+  "keywords": [
+    "security",
+    "npm-audit",
+    "vulnerability",
+    "reachability",
+    "static-analysis",
+    "call-graph",
+    "cli"
+  ],
+  "author": "Mhamad Sarkawt"
+}

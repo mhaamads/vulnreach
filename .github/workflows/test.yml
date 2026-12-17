@@ -19,3 +19,20 @@ jobs:
       - run: npm test
         env:
           GITHUB_TOKEN: ${{ github.token }}
+  action:
+    # Runs the GitHub Action the way users do, on the sample project; it should mark the vulnerable calls on their lines
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Install the sample project
+        working-directory: test/fixture
+        run: cp fixture.package.json package.json && cp fixture.package-lock.json package-lock.json && npm ci --no-audit --no-fund
+      - uses: ./
+        with:
+          working-directory: test/fixture
+          version: local
+          fail-on: none

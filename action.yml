@@ -11,7 +11,7 @@ inputs:
     description: Folder with package.json and installed node_modules
     default: .
   version:
-    description: vulnreach version from npm
+    description: vulnreach version from npm, or local to run this action's own checkout (used by vulnreach's CI)
     default: latest
 runs:
   using: composite
@@ -22,4 +22,9 @@ runs:
         GITHUB_TOKEN: ${{ github.token }}
         VULNREACH_VERSION: ${{ inputs.version }}
         VULNREACH_FAIL_ON: ${{ inputs.fail-on }}
-      run: npx --yes "vulnreach@$VULNREACH_VERSION" --fail-on "$VULNREACH_FAIL_ON"
+      run: |
+        if [ "$VULNREACH_VERSION" = local ]; then
+          node "$GITHUB_ACTION_PATH/index.js" --fail-on "$VULNREACH_FAIL_ON"
+        else
+          npx --yes "vulnreach@$VULNREACH_VERSION" --fail-on "$VULNREACH_FAIL_ON"
+        fi

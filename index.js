@@ -8,7 +8,7 @@ import { builtinModules, createRequire } from 'node:module';
 import { tmpdir, homedir } from 'node:os';
 import { parse } from '@babel/parser';
 import semver from 'semver';
-import { fixedFunctions, versionDiffFunctions, eachFunction, PARSE_OPTS } from './fixdiff.js';
+import { fixedFunctions, versionDiffFunctions, namesFromText, eachFunction, PARSE_OPTS } from './fixdiff.js';
 
 const root = process.cwd();
 const die = (msg) => { console.error(msg); process.exit(2); };
@@ -130,6 +130,13 @@ function autoTarget(spec) { // -> { spec Jelly can resolve, pkg } or null for yo
   }
   return /^[.#/~@]\//.test(spec) || /^[.#/~]/.test(spec) ? null : { spec, pkg: pkgName(spec) };
 }
+const isNuxt = ['nuxt.config.ts', 'nuxt.config.js', 'nuxt.config.mjs'].some(has);
+// --prepare: generate .nuxt (the auto-import list) with the project's own nuxi. Opt-in: it loads your nuxt.config and modules
+if (isNuxt && process.argv.includes('--prepare')) {
+  step('Running nuxi prepare...');
+  const r = spawnSync('npx', ['--no-install', 'nuxi', 'prepare'], { cwd: root, encoding: 'utf8', shell: process.platform === 'win32' });
+  if (r.status !== 0) die(`nuxi prepare failed:\n${(r.stderr || r.stdout || '').trim().split('\n').slice(-5).join('\n')}`);
+}
 const AUTO = new Map(); // local name -> { spec, pkg, imported }
 for (const f of ['.nuxt/imports.d.ts', 'auto-imports.d.ts', 'src/auto-imports.d.ts', 'types/auto-imports.d.ts']) {
   const src = read(join(root, f));
@@ -153,8 +160,8 @@ function autoUsed(src) { // auto-imported names this file calls and doesn't decl
     `\\bimport\\s+(?:[\\w$]+\\s*,\\s*)?\\{[^}]*(?<![\\w$])${reEsc(n)}(?![\\w$])[^}]*\\}\\s*from|\\bimport\\s+${reEsc(n)}\\s+from|\\b(?:const|let|var|function)\\s+${reEsc(n)}\\b`).test(src));
 }
 const notes = [];
-if (!has('.nuxt') && ['nuxt.config.ts', 'nuxt.config.js', 'nuxt.config.mjs'].some(has)) {
-  notes.push('Nuxt project without .nuxt/: run `npx nuxi prepare` first so calls to auto-imported functions are followed.');
+if (!has('.nuxt') && isNuxt) {
+  notes.push('Nuxt project without .nuxt/, so calls to auto-imported functions are not followed. Rerun with --prepare (runs nuxi prepare, which loads your nuxt.config) or run `npx nuxi prepare` first.');
 }
 
 // Package graph: which installed packages import which, and which of your files import each package directly
@@ -225,19 +232,20 @@ async function cached(name, maxAgeDays, compute) {
 let token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
 if (!token) token = spawnSync('gh', ['auth', 'token'], { encoding: 'utf8' }).stdout?.trim() || undefined;
 let rateLimited = 0;
-async function fixCommits(a) {
+const advisoryInfo = (a) => cached(`advisory-v2-${String(a.url).split('/').pop()}`, 7, async () => {
   const id = String(a.url).split('/').pop();
-  return cached(`advisory-${id}`, 7, async () => {
   try {
     const r = await fetch(`https://api.github.com/advisories/${id}`, { headers: token ? { authorization: `Bearer ${token}` } : {} });
     if (r.status === 403 || r.status === 429) rateLimited++;
     if (!r.ok) return null; // rate-limited (60/h without a token) or offline
-    const refs = (await r.json()).references || [];
+    const j = await r.json();
     // ponytail: first 3 commits; advisories often list the same fix backported to many branches
-    return [...new Set(refs.filter((u) => /github\.com\/[^/]+\/[^/]+\/(pull\/\d+\/)?commits?\/[0-9a-f]{7,40}/.test(u)))].slice(0, 3);
+    const commits = [...new Set((j.references || []).filter((u) => /github\.com\/[^/]+\/[^/]+\/(pull\/\d+\/)?commits?\/[0-9a-f]{7,40}/.test(u)))].slice(0, 3);
+    return { commits, text: `${j.summary || ''}\n${j.description || ''}` };
   } catch { return null; }
-  });
-}
+});
+const fixCommits = async (a) => (await advisoryInfo(a))?.commits ?? null;
+
 const commitCache = new Map();
 const fixed = (u) => commitCache.get(u) ?? commitCache.set(u, (async () => {
   const value = await cached(`commit-${u.split('/').slice(3).join('-')}`, Infinity,
@@ -247,7 +255,7 @@ const fixed = (u) => commitCache.get(u) ?? commitCache.set(u, (async () => {
 
 // Find the named functions in the installed copy of the package -> Jelly locations
 function locate(pkgDir, file, names) {
-  const targets = existsSync(join(pkgDir, file)) ? [file] : [...files(pkgDir)].map((f) => posix(relative(pkgDir, f)));
+  const targets = file && existsSync(join(pkgDir, file)) ? [file] : [...files(pkgDir)].map((f) => posix(relative(pkgDir, f)));
   const out = [];
   for (const t of targets) {
     const src = read(join(pkgDir, t));
@@ -312,6 +320,10 @@ const vulns = await Promise.all(Object.values(report.vulnerabilities || {})
       let targets = [], functionsFrom = 'fix commit';
       for (const c of commits || []) for (const [file, names] of await fixed(c)) targets.push(...locate(join(root, node), file, names));
       if (!targets.length) { targets = await versionDiffTargets(v.name, node, a.range); functionsFrom = 'version diff'; }
+      if (!targets.length) { // a guess, and labeled as one
+        const names = namesFromText((await advisoryInfo(a))?.text || a.title, v.name);
+        if (names.size) { targets = locate(join(root, node), null, names); functionsFrom = 'advisory text'; }
+      }
       const uniq = [...new Map(targets.map((t) => [`${t.filename}:${t.start.line}:${t.start.column}`, t])).values()];
       return { ...a, commits, targets: uniq, functionsFrom: uniq.length ? functionsFrom : null, status: 1, stacks: [] };
     }));
@@ -448,7 +460,7 @@ for (const v of vulns) {
       : !fns.length ? (a.commits === null ? 'could not read the advisory (set GITHUB_TOKEN or log in with `gh`)'
         : 'could not tell which functions are vulnerable (no usable fix commit or version diff)')
       : v.jellyError ? `call analysis failed: ${v.jellyError}`
-      : `no call to ${fns.map((f) => `${f}()`).join(', ')} found`;
+      : `no call to ${fns.map((f) => `${f}()`).join(', ')} found${a.functionsFrom === 'advisory text' ? ' (functions guessed from the advisory text)' : ''}`;
   }
   v.calls = [...sites.values()];
   v.status = Math.max(...v.advisories.map((a) => a.status));

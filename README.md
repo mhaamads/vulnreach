@@ -118,6 +118,7 @@ minimatch                              # lint tooling only
 | `--fail-on <level>` | Exit with 1 on `called`, `imported` (default) or `none` |
 | `--baseline <file>` | Fail only on findings missing from an earlier `--json` result |
 | `--pm <name>` | `npm`, `pnpm`, `yarn` or `bun`, when a project has several lockfiles |
+| `--prepare` | Nuxt: run `nuxi prepare` first so auto-imports are known. Loads your `nuxt.config` |
 | `--no-cache` | Skip the cache in `~/.cache/vulnreach` |
 
 Set `GITHUB_TOKEN`, or log in with `gh`, to raise GitHub's rate limit for advisory lookups.
@@ -126,7 +127,7 @@ Set `GITHUB_TOKEN`, or log in with `gh`, to raise GitHub's rate limit for adviso
 
 1. **Find vulnerabilities.** `npm audit` for npm projects. For pnpm, yarn and bun, the installed packages are checked against the same npm advisory database.
 2. **Check what's loaded.** Follows `import` and `require` from your files through `node_modules`, including Vue and Svelte files and Nuxt or `unplugin-auto-import` auto-imports. Tests and build config are kept apart from app code.
-3. **Find the vulnerable functions.** Reads the commit that fixed each advisory and records the functions it changed. Without a usable commit, it compares your installed version with the first fixed release.
+3. **Find the vulnerable functions.** Reads the commit that fixed each advisory and records the functions it changed. Without a usable commit, it compares your installed version with the first fixed release. As a last resort it uses function names mentioned in the advisory, and labels them as a guess.
 4. **Check the calls.** Builds a call graph with [Jelly](https://github.com/cs-au-dk/jelly) and follows calls through other packages to the vulnerable functions.
 
 Your code is only read, never run.
@@ -152,9 +153,9 @@ Your source code never leaves your machine. vulnreach sends:
 ## Limitations
 
 - JavaScript and TypeScript only. Yarn Plug'n'Play needs `nodeLinker: node-modules`.
-- Nuxt auto-imports need a `.nuxt` folder (`npx nuxi prepare`).
+- Nuxt auto-imports need a `.nuxt` folder. Use `--prepare`, or run `npx nuxi prepare` first.
 - The call graph is approximate. It can report calls that can't happen, and it misses calls built at runtime (`eval`, computed `require`).
-- If neither a fix commit nor a version diff identifies the vulnerable functions, the advisory stays IMPORTED.
+- If no fix commit, version diff or advisory text names the vulnerable functions, the advisory stays IMPORTED.
 
 ## Development
 

@@ -5,6 +5,7 @@ import { existsSync, copyFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { namesFromText } from '../fixdiff.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = join(here, 'fixture');
@@ -57,6 +58,9 @@ let ign; try { ign = JSON.parse(run(process.execPath, [join(here, '..', 'index.j
 rmSync(join(fixture, '.vulnreachignore')); rmSync(baseFile);
 checks.push([ign && ign.ignored.some((p) => p.name === 'minimist') && !ign.packages.some((p) => p.name === 'minimist')
   && ign.packages.some((p) => p.name === 'qs') && ign.notes.some((n) => /expired/.test(n)), '.vulnreachignore hides minimist; the expired qs entry counts again']);
+const guess = (t, p) => [...namesFromText(t, p)].join(',');
+checks.push([guess('Code Injection via `_.template` imports', 'lodash') === 'template' && guess('qs.stringify with arrayFormat', 'qs') === 'stringify'
+  && guess('Calling `merge()` with input', 'deepmerge') === 'merge' && guess('`ignore` pattern with `root`', 'glob') === '', 'advisory-text guess: function names only, not option names']);
 let failed = 0;
 for (const [ok, what] of checks) { console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}`); if (!ok) failed++; }
 if (failed) { console.log('\n--- output ---\n' + r.stdout + r.stderr); process.exit(1); }

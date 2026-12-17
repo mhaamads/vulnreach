@@ -92,3 +92,13 @@ export function versionDiffFunctions(diff, readInstalled) {
   }
   return result;
 }
+
+// Last resort: function names the advisory text mentions, like `_.template`, `qs.stringify` or `merge()`
+export function namesFromText(text, pkg) {
+  const alias = [...new Set(['_', pkg.replace(/^@.*\//, '').replace(/[-.](\w)/g, (m, c) => c.toUpperCase())])].map((x) => x.replace(/[$.*+?^(){}|[\]\\]/g, '\\$&')).join('|');
+  const names = new Set();
+  for (const m of text.matchAll(new RegExp(`(?<![\\w$])(?:${alias})\\.([A-Za-z_$][\\w$]*)`, 'g'))) names.add(m[1]);
+  for (const m of text.matchAll(/`(?:[\w$]+\.)+([A-Za-z_$][\w$]*)(?:\(\))?`|`([A-Za-z_$][\w$]*)\(\)`/g)) names.add(m[1] || m[2]);
+  for (const w of ['prototype', 'constructor', 'toString', 'call', 'apply', 'length', 'js', 'json']) names.delete(w);
+  return names;
+}

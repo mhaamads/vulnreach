@@ -6,8 +6,8 @@ on:
   push:
     tags: ['v*.*.*']
 permissions:
-  contents: read
-  id-token: write
+  contents: write   # create the GitHub release
+  id-token: write   # npm provenance
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -25,3 +25,9 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
       - run: npm install -g npm@latest
       - run: npm publish --provenance --access public
+      - name: GitHub release from the CHANGELOG section
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v h="## ${GITHUB_REF_NAME#v} " 'index($0, h) == 1 { p = 1; next } /^## / { p = 0 } p' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md

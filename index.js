@@ -1,28 +1,91 @@
 #!/usr/bin/env node
 // Run at a project root. npm audit -> import walk (is the package loaded?) -> fix-commit diffs (which functions are vulnerable?)
 // -> Jelly call graph (does your code call them, directly or through other packages?)
-import { spawnSync } from 'node:child_process';
+import { spawnSync, spawn } from 'node:child_process';
 import { readFileSync, readdirSync, existsSync, writeFileSync, mkdtempSync, rmSync, mkdirSync, symlinkSync, realpathSync } from 'node:fs';
 import { join, dirname, relative, extname, sep, resolve } from 'node:path';
 import { builtinModules, createRequire } from 'node:module';
 import { tmpdir, homedir } from 'node:os';
 import { parse } from '@babel/parser';
+import semver from 'semver';
 import { fixedFunctions, eachFunction, PARSE_OPTS } from './fixdiff.js';
 
 const root = process.cwd();
 const die = (msg) => { console.error(msg); process.exit(2); };
-if (!existsSync(join(root, 'package.json'))) die('No package.json here. Run this at the root of your project.');
-if (!existsSync(join(root, 'node_modules'))) die('No node_modules here. Run `npm install` first.');
+const arg = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
 const tty = process.stdout.isTTY;
 const color = (code, s) => (tty ? `\x1b[${code}m${s}\x1b[0m` : s);
 const step = (s) => process.stderr.isTTY && process.stderr.write(color(90, `${s}\n`));
+if (!existsSync(join(root, 'package.json'))) die('No package.json here. Run this at the root of your project.');
 
-// 1. Vulnerabilities
-step('Running npm audit...');
-const res = spawnSync('npm', ['audit', '--json'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, shell: process.platform === 'win32' });
+// Package manager: --pm, else the lockfile. npm uses `npm audit`; the others are checked straight from node_modules.
+const has = (f) => existsSync(join(root, f));
+const pm = arg('--pm') || (has('package-lock.json') || has('npm-shrinkwrap.json') ? 'npm'
+  : has('pnpm-lock.yaml') ? 'pnpm' : has('bun.lock') || has('bun.lockb') ? 'bun' : has('yarn.lock') ? 'yarn' : 'npm');
+if (!['npm', 'pnpm', 'yarn', 'bun'].includes(pm)) die(`Unknown --pm ${pm}. Use npm, pnpm, yarn or bun.`);
+if (!has('node_modules')) {
+  if (has('.pnp.cjs')) die("Yarn Plug'n'Play isn't supported. Add `nodeLinker: node-modules` to .yarnrc.yml, then run `yarn install`.");
+  die(`No node_modules here. Run \`${pm} install\` first.`);
+}
+
+// Every installed package: real folder -> { name, version }. Handles npm, yarn, bun and pnpm's .pnpm store.
+function installedPackages() {
+  const out = new Map();
+  const list = (d) => { try { return readdirSync(d); } catch { return []; } };
+  const walk = (nm) => {
+    for (const n of list(nm)) {
+      if (n === '.pnpm') { for (const id of list(join(nm, n))) walk(join(nm, n, id, 'node_modules')); continue; }
+      if (n.startsWith('.')) continue;
+      if (n.startsWith('@')) { for (const s of list(join(nm, n))) visit(join(nm, n, s)); continue; }
+      visit(join(nm, n));
+    }
+  };
+  const visit = (dir) => {
+    let real; try { real = realpathSync(dir); } catch { return; }
+    if (out.has(real)) return;
+    let pj; try { pj = JSON.parse(readFileSync(join(real, 'package.json'), 'utf8')); } catch { return; }
+    if (!pj.name || !pj.version) return;
+    out.set(real, { name: pj.name, version: pj.version });
+    walk(join(real, 'node_modules'));
+  };
+  walk(join(root, 'node_modules'));
+  return out;
+}
+
+// 1. Vulnerabilities, normalized to npm audit's shape: { name, severity, range, via: [advisory], fixAvailable }
+const SEVERITY = ['info', 'low', 'moderate', 'high', 'critical'];
 let report;
-try { report = JSON.parse(res.stdout); } catch { die('npm audit failed:\n' + res.stderr); }
-if (report.error) die(`npm audit failed: ${report.error.summary || report.error.code}`);
+if (pm === 'npm') {
+  step('Running npm audit...');
+  const res = spawnSync('npm', ['audit', '--json'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, shell: process.platform === 'win32' });
+  try { report = JSON.parse(res.stdout); } catch { die('npm audit failed:\n' + res.stderr); }
+  if (report.error) die(`npm audit failed: ${report.error.summary || report.error.code}`);
+} else {
+  // Same advisory database npm audit and bun audit use, queried with the versions actually installed
+  const installed = [...installedPackages().values()];
+  step(`Checking ${installed.length} installed packages against the npm advisory database...`);
+  const query = {};
+  for (const { name, version } of installed) (query[name] ??= new Set()).add(version);
+  let found;
+  try {
+    const r = await fetch('https://registry.npmjs.org/-/npm/v1/security/advisories/bulk', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(Object.fromEntries(Object.entries(query).map(([n, v]) => [n, [...v]]))),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    found = await r.json();
+  } catch (e) { die(`Could not reach the npm advisory database: ${e.message}`); }
+  report = { vulnerabilities: {} };
+  for (const [name, advisories] of Object.entries(found)) {
+    const hits = advisories.filter((a) => [...query[name]].some((v) => semver.satisfies(v, a.vulnerable_versions, { includePrerelease: true })));
+    if (!hits.length) continue;
+    report.vulnerabilities[name] = {
+      name, via: hits.map((a) => ({ title: a.title, url: a.url, severity: a.severity, range: a.vulnerable_versions })),
+      severity: hits.map((a) => a.severity).sort((x, y) => SEVERITY.indexOf(y) - SEVERITY.indexOf(x))[0],
+      range: [...new Set(hits.map((a) => a.vulnerable_versions))].join(' || '),
+    };
+  }
+}
 
 // 2. Package-level reachability: which installed package dirs get imported, starting from your code
 const EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.vue', '.svelte']);
@@ -47,7 +110,7 @@ const read = (f) => { try { return readFileSync(f, 'utf8'); } catch { return '';
 function resolvePkg(name, fromDir) {
   for (let d = fromDir; ; d = dirname(d)) {
     const c = join(d, 'node_modules', name);
-    if (existsSync(join(c, 'package.json'))) return c;
+    if (existsSync(join(c, 'package.json'))) return realpathSync(c);
     if (d === root || dirname(d) === d) return null;
   }
 }
@@ -55,14 +118,55 @@ function resolvePkg(name, fromDir) {
 // Test files and build/lint config don't ship with your app
 const TEST = /(^|\/)(__tests__|__mocks__|tests?|spec|e2e|cypress)\/|\.(spec|test|cy|stories)\.[cm]?[jt]sx?$/;
 const TOOLING = /(^|\/)([^/]*\.config|\.[^/]*rc)\.[cm]?[jt]s$/;
+// Auto-imports (Nuxt's .nuxt/imports.d.ts, unplugin-auto-import's auto-imports.d.ts): functions your code
+// calls with no import line. Each becomes an import, so both the import walk and the call graph follow it.
+const reEsc = (x) => x.replace(/[$.*+?^(){}|[\]\\]/g, '\\$&');
+const nuxtApp = (() => { try { return join(realpathSync(join(root, 'node_modules', 'nuxt')), 'dist', 'app'); } catch { return null; } })();
+function autoTarget(spec) { // -> { spec Jelly can resolve, pkg } or null for your own files and unknown aliases
+  if (spec === '#app' || spec.startsWith('#app/')) {
+    const base = join(nuxtApp || '', spec.slice(5));
+    const file = nuxtApp && [`${base}.js`, `${base}.mjs`, join(base, 'index.js')].find(existsSync);
+    return file ? { spec: file, pkg: 'nuxt' } : null;
+  }
+  return /^[.#/~@]\//.test(spec) || /^[.#/~]/.test(spec) ? null : { spec, pkg: pkgName(spec) };
+}
+const AUTO = new Map(); // local name -> { spec, pkg, imported }
+for (const f of ['.nuxt/imports.d.ts', 'auto-imports.d.ts', 'src/auto-imports.d.ts', 'types/auto-imports.d.ts']) {
+  const src = read(join(root, f));
+  for (const m of src.matchAll(/export\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/g)) {
+    const t = autoTarget(m[2]);
+    if (t) for (const part of m[1].split(',')) {
+      const [imported, local] = part.trim().split(/\s+as\s+/);
+      if (imported) AUTO.set(local || imported, { ...t, imported });
+    }
+  }
+  for (const m of src.matchAll(/const\s+([\w$]+)\s*:\s*typeof\s+import\(\s*['"]([^'"]+)['"]\s*\)(?:\[\s*['"]([\w$]+)['"]\s*\])?/g)) {
+    const t = autoTarget(m[2]);
+    if (t) AUTO.set(m[1], { ...t, imported: m[3] || 'default' });
+  }
+}
+const AUTO_RE = AUTO.size && new RegExp(`(?<![\\w$.])(${[...AUTO.keys()].map(reEsc).join('|')})\\s*\\(`, 'g');
+function autoUsed(src) { // auto-imported names this file calls and doesn't declare or import itself
+  if (!AUTO_RE) return [];
+  const names = new Set([...src.matchAll(AUTO_RE)].map((m) => m[1]));
+  return [...names].filter((n) => !new RegExp( // a real import { n } / import n from, or a local declaration of n
+    `\\bimport\\s+(?:[\\w$]+\\s*,\\s*)?\\{[^}]*(?<![\\w$])${reEsc(n)}(?![\\w$])[^}]*\\}\\s*from|\\bimport\\s+${reEsc(n)}\\s+from|\\b(?:const|let|var|function)\\s+${reEsc(n)}\\b`).test(src));
+}
+const notes = [];
+if (!has('.nuxt') && ['nuxt.config.ts', 'nuxt.config.js', 'nuxt.config.mjs'].some(has)) {
+  notes.push('Nuxt project without .nuxt/: run `npx nuxi prepare` first so calls to auto-imported functions are followed.');
+}
+
 // Package graph: which installed packages import which, and which of your files import each package directly
 const edges = new Map();       // package key -> Set(package keys it imports)
 const importersOf = new Map(); // package key -> Set(your files that import it directly)
 const add = (m, k, v) => (m.get(k) ?? m.set(k, new Set()).get(k)).add(v);
 const queue = [], scanned = new Set();
 function scan(file, fromPkg) {
-  for (const m of read(file).matchAll(RE)) {
-    const spec = m[1] || m[2] || m[3];
+  const src = read(file);
+  const specs = [...src.matchAll(RE)].map((m) => m[1] || m[2] || m[3]);
+  if (!fromPkg) for (const n of autoUsed(src)) specs.push(AUTO.get(n).pkg);
+  for (const spec of specs) {
     if (/^[./#]/.test(spec) || spec.startsWith('node:') || BUILTIN.has(spec) || BUILTIN.has(pkgName(spec))) continue;
     const dir = resolvePkg(pkgName(spec), dirname(file));
     if (!dir) continue;
@@ -151,11 +255,16 @@ function locate(pkgDir, file, names) {
 }
 
 step('Reading fix commits...');
+const pkgCache = new Map();
+const pkgAt = (k) => pkgCache.get(k) ?? pkgCache.set(k, (() => { try { return JSON.parse(read(join(root, k, 'package.json'))); } catch { return {}; } })()).get(k);
 const SEV = { critical: 0, high: 1, moderate: 2, low: 3, info: 4 };
 const vulns = await Promise.all(Object.values(report.vulnerabilities || {})
   .filter((v) => v.via.some((x) => typeof x === 'object')) // the package that actually has the advisory
   .map(async (v) => {
-    const node = (v.nodes || []).find((n) => reached.has(n));
+    const node = [...reached.keys()].find((k) => { // reached is ordered app paths first
+      const p = pkgAt(k);
+      return p.name === v.name && (!semver.validRange(v.range) || semver.satisfies(p.version, v.range, { includePrerelease: true }));
+    });
     const advisories = await Promise.all(v.via.filter((x) => typeof x === 'object').map(async (a) => {
       if (!node) return { ...a, status: 0 };
       const commits = await fixCommits(a);
@@ -199,7 +308,10 @@ if (toAnalyze.length) {
     const rel = relative(root, f), vue = f.endsWith('.vue') || f.endsWith('.svelte');
     const out = join(mirror, vue ? `${rel}.ts` : rel);
     mkdirSync(dirname(out), { recursive: true });
-    writeFileSync(out, vue ? scriptOnly(read(f)) : read(f));
+    const code = vue ? scriptOnly(read(f)) : read(f);
+    // auto-imports become real imports, added at the end so line numbers stay the same (imports are hoisted)
+    const extra = autoUsed(code).map((n) => { const a = AUTO.get(n); return `import { ${a.imported} as ${n} } from ${JSON.stringify(a.spec)};`; });
+    writeFileSync(out, extra.length ? `${code}\n${extra.join('\n')}\n` : code);
     return [f, out];
   }));
   writeFileSync(join(mirror, 'package.json'), read(join(root, 'package.json')));
@@ -209,27 +321,41 @@ if (toAnalyze.length) {
   const base = commonDir(mirror, realpathSync(join(root, 'node_modules')));
   // One small run per vulnerable package: only your files that import its path, only the packages on that path.
   // ponytail: a call reaching the vulnerable code through an unrelated package's callback is missed
-  for (const [i, v] of toAnalyze.entries()) {
-    step(`Call graph ${i + 1}/${toAnalyze.length}: ${v.chain.slice(1).join(' → ')} (${v.entries.length} of your files)...`);
+  // ponytail: up to 4 runs at once (each needs up to ~1-2 GB on big projects); raise if machines have more memory
+  const runOne = (v, i) => new Promise((done) => {
     const input = v.advisories.flatMap((a) => (a.targets || []).map((t) => ({
       npm: { name: v.name, url: a.url, range: v.range },
       loc: { filename: t.filename, start: { line: t.start.line, column: t.start.column }, end: { line: t.end.line, column: t.end.column } },
     })));
-    writeFileSync(join(tmp, 'v.json'), JSON.stringify(input));
-    rmSync(join(tmp, 'cs.json'), { force: true });
-    const r = spawnSync(process.execPath, ['--max-old-space-size=8192', jelly, '-b', base, '-v', join(tmp, 'v.json'), '--callstacks-json', join(tmp, 'cs.json'),
+    const vFile = join(tmp, `v${i}.json`), csFile = join(tmp, `cs${i}.json`);
+    writeFileSync(vFile, JSON.stringify(input));
+    const child = spawn(process.execPath, ['--max-old-space-size=8192', jelly, '-b', base, '-v', vFile, '--callstacks-json', csFile,
       '--no-print-progress', '--no-tty', '-l', 'error', '-i', '120', '--ignore-unresolved', '--include-packages', ...v.chain.slice(1),
-      '--', ...v.entries.map((f) => mirrored.get(f))], { cwd: mirror, encoding: 'utf8', maxBuffer: 1 << 28 });
-    try {
-      for (const { vulnerability, paths } of JSON.parse(readFileSync(join(tmp, 'cs.json'), 'utf8'))) {
-        for (const a of v.advisories) if (a.url === vulnerability.npm?.url) { a.status = 2; a.stacks.push(...paths.stacks); }
+      '--', ...v.entries.map((f) => mirrored.get(f))], { cwd: mirror });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { out += d; });
+    child.on('close', (code) => {
+      try {
+        for (const { vulnerability, paths } of JSON.parse(readFileSync(csFile, 'utf8'))) {
+          for (const a of v.advisories) if (a.url === vulnerability.npm?.url) { a.status = 2; a.stacks.push(...paths.stacks); }
+        }
+      } catch {
+        v.jellyError = /heap out of memory/.test(out) ? 'out of memory (too large for the call graph)'
+          : out.split('\n').find((l) => /error/i.test(l))?.trim() || `exit ${code}`;
       }
-    } catch {
-      const out = `${r.stderr}\n${r.stdout}`;
-      v.jellyError = /heap out of memory/.test(out) ? 'out of memory (too large for the call graph)'
-        : out.split('\n').find((l) => /error/i.test(l))?.trim() || `exit ${r.status}`;
+      done();
+    });
+  });
+  let next = 0, finished = 0;
+  const worker = async () => {
+    while (next < toAnalyze.length) {
+      const i = next++;
+      await runOne(toAnalyze[i], i);
+      step(`Call graph ${++finished}/${toAnalyze.length}: ${toAnalyze[i].chain.slice(1).join(' → ')}`);
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, toAnalyze.length) }, worker));
   rmSync(tmp, { recursive: true, force: true });
 }
 // Turn call stacks into call sites: your file:line -> packages passed through -> vulnerable functions
@@ -273,52 +399,81 @@ for (const v of vulns) {
 }
 vulns.sort((a, b) => b.status - a.status || SEV[a.severity] - SEV[b.severity]);
 const STATUS = ['not-reachable', 'imported', 'called'];
-const fixText = (v) => !v.fixAvailable ? null : v.fixAvailable === true ? 'npm audit fix' : `upgrade ${v.fixAvailable.name} to ${v.fixAvailable.version}`;
+const fixText = (v) => pm !== 'npm' ? { pnpm: 'pnpm audit --fix', bun: 'bun audit fix', yarn: has('.yarnrc.yml') ? `yarn up -R ${v.name}` : `yarn upgrade ${v.name}` }[pm]
+  : !v.fixAvailable ? null : v.fixAvailable === true ? 'npm audit fix' : `upgrade ${v.fixAvailable.name} to ${v.fixAvailable.version}`;
 const count = (s) => vulns.filter((v) => v.status === s).length;
 // npm audit also lists packages with no advisory of their own that only depend on a vulnerable one
 const auditTotal = Object.keys(report.vulnerabilities || {}).length, dependents = auditTotal - vulns.length;
-const exitCode = count(2) || count(1) ? 1 : 0;
+// --fail-on: what makes the exit code 1. called = only vulnerable calls; imported (default) = calls or imports; none = never
+const failOn = arg('--fail-on') || 'imported';
+if (!['called', 'imported', 'none'].includes(failOn)) die(`Unknown --fail-on ${failOn}. Use called, imported or none.`);
+const exitCode = failOn === 'none' ? 0 : failOn === 'called' ? (count(2) ? 1 : 0) : (count(2) || count(1) ? 1 : 0);
+const idOf = (a) => String(a.url).split('/').pop();
+// Exit codes are set, not forced: process.exit() can cut off large output that is still being written to a pipe
+process.exitCode = exitCode;
 
-// 5a. JSON report
 if (process.argv.includes('--json')) {
   console.log(JSON.stringify({
+    notes,
     summary: { vulnerable: vulns.length, called: count(2), imported: count(1), notReachable: count(0), dependentsOnly: dependents, npmAuditTotal: auditTotal },
     packages: vulns.map((v) => ({
       name: v.name, severity: v.severity, vulnerableRange: v.range, status: STATUS[v.status],
       importPath: v.chain || null, fix: fixText(v), calls: v.calls,
       advisories: v.advisories.map((a) => ({
-        id: String(a.url).split('/').pop(), title: a.title, url: a.url, severity: a.severity,
+        id: idOf(a), title: a.title, url: a.url, severity: a.severity,
         status: STATUS[a.status], ...(a.reason && { reason: a.reason }), calls: a.calls,
       })),
     })),
   }, null, 2));
-  process.exit(exitCode);
+} else printText();
+
+// On GitHub Actions: mark each vulnerable call on its line in the pull request, and add a table to the run summary
+if (process.env.GITHUB_ACTIONS === 'true' && !process.argv.includes('--json')) {
+  const prop = (x) => String(x).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C');
+  const msg = (x) => String(x).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  for (const v of vulns.filter((x) => x.status === 2)) {
+    const hit = v.advisories.filter((a) => a.status === 2);
+    for (const c of v.calls.slice(0, 10)) {
+      console.log(`::error file=${prop(c.file)},line=${c.line},title=${prop(`vulnreach: ${v.name} (${v.severity})`)}::${msg(
+        `This line reaches vulnerable code in ${v.name}: ${c.functions.map((f) => `${f}()`).join(', ')}\n${hit.map((a) => `${idOf(a)} ${a.title}`).join('\n')}${fixText(v) ? `\nFix: ${fixText(v)}` : ''}`)}`);
+    }
+  }
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    const md = (x) => String(x).replace(/\|/g, '\\|');
+    const rows = vulns.map((v) => `| ${['⚪ Not reachable', '🟡 Imported', '🔴 Called'][v.status]} | \`${v.name}\` | ${v.severity} | ${
+      v.calls.length ? v.calls.slice(0, 3).map((c) => `\`${c.file}:${c.line}\``).join('<br>') : md(v.advisories.find((a) => a.reason)?.reason || (v.chain ? v.chain.join(' → ') : 'not imported'))} | ${md(fixText(v) || '')} |`);
+    writeFileSync(process.env.GITHUB_STEP_SUMMARY, [
+      '## vulnreach', '',
+      `**${count(2)} called** · ${count(1)} imported · ${count(0)} not reachable (of ${vulns.length} vulnerable packages)`, '',
+      ...(vulns.length ? ['| Status | Package | Severity | Where / why | Fix |', '|---|---|---|---|---|', ...rows] : ['No known vulnerabilities.']), '',
+    ].join('\n'), { flag: 'a' });
+  }
 }
 
-// 5b. Text report
-if (!vulns.length) { console.log(color(32, 'No known vulnerabilities.')); process.exit(0); }
-const LABEL = [color(90, 'NOT REACHABLE'), color('1;33', 'IMPORTED'), color('1;31', 'CALLED')];
-const SEVC = { critical: '1;31', high: 31, moderate: 33, low: 90, info: 90 };
-const dim = (s) => color(90, s);
-for (const v of vulns) {
-  console.log(`\n${LABEL[v.status]}  ${color(1, v.name)}  ${color(SEVC[v.severity], v.severity)}  ${dim(v.range)}`);
-  console.log(`  path   ${v.chain ? v.chain.join(' → ') : dim('nothing in your code imports it')}`);
-  for (const [i, c] of v.calls.slice(0, 5).entries()) {
-    console.log(`  ${i ? '      ' : color(31, 'calls ')} ${c.file}:${c.line}${c.via.length ? dim(` → ${c.via.join(' → ')}`) : ''} → ${c.functions.map((f) => `${f}()`).join(', ')}`);
+function printText() {
+  if (!vulns.length) { console.log(color(32, 'No known vulnerabilities.')); return; }
+  const LABEL = [color(90, 'NOT REACHABLE'), color('1;33', 'IMPORTED'), color('1;31', 'CALLED')];
+  const SEVC = { critical: '1;31', high: 31, moderate: 33, low: 90, info: 90 };
+  const dim = (x) => color(90, x);
+  for (const v of vulns) {
+    console.log(`\n${LABEL[v.status]}  ${color(1, v.name)}  ${color(SEVC[v.severity], v.severity)}  ${dim(v.range)}`);
+    console.log(`  path   ${v.chain ? v.chain.join(' → ') : dim('nothing in your code imports it')}`);
+    for (const [i, c] of v.calls.slice(0, 5).entries()) {
+      console.log(`  ${i ? '      ' : color(31, 'calls ')} ${c.file}:${c.line}${c.via.length ? dim(` → ${c.via.join(' → ')}`) : ''} → ${c.functions.map((f) => `${f}()`).join(', ')}`);
+    }
+    if (v.calls.length > 5) console.log(dim(`         +${v.calls.length - 5} more call sites (see --json)`));
+    const reasons = new Set(v.advisories.map((a) => a.reason));
+    const shared = reasons.size === 1 && v.advisories[0].reason;
+    if (shared && v.status) console.log(`  note   ${dim(shared)}`);
+    for (const a of v.advisories) {
+      console.log(`  ${a.status === 2 ? color(31, '●') : dim('○')} ${dim(idOf(a))}  ${a.title}`);
+      if (a.reason && v.status && !shared) console.log(dim(`                         ${a.reason}`));
+    }
+    const fix = fixText(v);
+    if (fix) console.log(`  fix    ${fix}`);
   }
-  if (v.calls.length > 5) console.log(dim(`         +${v.calls.length - 5} more call sites (see --json)`));
-  const reasons = new Set(v.advisories.map((a) => a.reason));
-  const shared = reasons.size === 1 && v.advisories[0].reason;
-  if (shared && v.status) console.log(`  note   ${dim(shared)}`);
-  for (const a of v.advisories) {
-    const id = String(a.url).split('/').pop();
-    console.log(`  ${a.status === 2 ? color(31, '●') : dim('○')} ${dim(id)}  ${a.title}`);
-    if (a.reason && v.status && !shared) console.log(dim(`                         ${a.reason}`));
-  }
-  const fix = fixText(v);
-  if (fix) console.log(`  fix    ${fix}`);
+  console.log(`\n${vulns.length} vulnerable packages: ${color('1;31', `${count(2)} called`)}, ${color('1;33', `${count(1)} imported`)}, ${count(0)} not reachable`);
+  if (dependents > 0) console.log(dim(`npm audit shows ${auditTotal}: these ${vulns.length} plus ${dependents} that only depend on them and clear up once these are fixed.`));
+  if (count(2)) console.log(dim('Calls come from a static call graph and can over-report. Check a path before acting on it.'));
+  for (const n of notes) console.log(color(33, n));
 }
-console.log(`\n${vulns.length} vulnerable packages: ${color('1;31', `${count(2)} called`)}, ${color('1;33', `${count(1)} imported`)}, ${count(0)} not reachable`);
-if (dependents > 0) console.log(dim(`npm audit shows ${auditTotal}: these ${vulns.length} plus ${dependents} that only depend on them and clear up once these are fixed.`));
-if (count(2)) console.log(dim('Calls come from a static call graph and can over-report. Check a path before acting on it.'));
-process.exit(exitCode);

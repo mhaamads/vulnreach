@@ -1,0 +1,25 @@
+name: vulnreach
+description: Find the npm vulnerabilities your code actually calls, and mark each call on the pull request.
+branding:
+  icon: shield
+  color: red
+inputs:
+  fail-on:
+    description: "What fails the check: called (vulnerable code is called), imported (also when only loaded), or none"
+    default: called
+  working-directory:
+    description: Folder with package.json and installed node_modules
+    default: .
+  version:
+    description: vulnreach version from npm
+    default: latest
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        VULNREACH_VERSION: ${{ inputs.version }}
+        VULNREACH_FAIL_ON: ${{ inputs.fail-on }}
+      run: npx --yes "vulnreach@$VULNREACH_VERSION" --fail-on "$VULNREACH_FAIL_ON"

@@ -9,7 +9,7 @@
 npx vulnreach
 ```
 
-Run it at the root of an npm project.
+Run it at the root of your project. Works with npm, pnpm, yarn and bun.
 
 ## Example
 
@@ -22,8 +22,8 @@ CALLED  qs  high  <=6.16.0
 
 IMPORTED  ws  high  8.0.0 - 8.22.2
   path   vite.config.ts → vite → ws
+  note   only used by vite.config.ts, not your app code
   ○ GHSA-37g9-w4hg-h9qr  Memory exhaustion DoS
-                         only used by vite.config.ts, not your app code
 
 NOT REACHABLE  minimist  critical  1.0.0 - 1.2.5
   path   nothing in your code imports it
@@ -34,12 +34,12 @@ NOT REACHABLE  minimist  critical  1.0.0 - 1.2.5
 | Status | Meaning |
 |---|---|
 | **CALLED** | Your code calls the vulnerable function. Fix this first. |
-| **IMPORTED** | The package is loaded, but no vulnerable call was found. |
+| **IMPORTED** | The package is loaded, but no vulnerable call was found, or it's only used by tests and build config. |
 | **NOT REACHABLE** | Installed, but never imported. |
 
 ## Why
 
-Most audit warnings don't affect your app. The package is never loaded, only your build tools use it, or your code never calls the vulnerable function. vulnreach sorts them so you fix what matters first, and shows the exact file and line as proof.
+Most audit warnings don't affect your app. The package is never loaded, only your build tools or tests use it, or your code never calls the vulnerable function. vulnreach sorts them so you fix what matters first, and shows the exact file and line as proof.
 
 ### Why the count is lower than `npm audit`
 
@@ -51,29 +51,53 @@ vulnreach:   4 vulnerable packages
              npm audit shows 16: these 4 plus 12 that only depend on them
 ```
 
-The 12 have no bug of their own. They are flagged because they load one of the 4, and they clear up once the 4 are fixed.
+The 12 have no bug of their own. They clear up once the 4 are fixed.
 
-## How it works
+## GitHub Action
 
-1. Gets the vulnerabilities from `npm audit`.
-2. Follows your `import`s and `require`s to see which packages your code loads. `.vue` and `.svelte` files are included; `.gitignore`d files are skipped.
-3. Reads each advisory's fix commit to find which functions were vulnerable.
-4. Builds a call graph with [Jelly](https://github.com/cs-au-dk/jelly) to find calls to those functions, even through other packages.
+Checks every pull request and marks each vulnerable call on the line that makes it.
+
+```yaml
+name: vulnreach
+on: pull_request
+jobs:
+  vulnreach:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - uses: mhaamads/vulnreach@v0
+        with:
+          fail-on: called   # called | imported | none
+```
+
+The run summary gets a table of every vulnerable package.
 
 ## Options
 
 ```bash
-npx vulnreach --json       # machine-readable output
-npx vulnreach --no-cache   # skip the cache in ~/.cache/vulnreach
+npx vulnreach --json              # machine-readable output
+npx vulnreach --fail-on called    # exit 1 only for vulnerable calls
+npx vulnreach --pm pnpm           # choose when you have several lockfiles
+npx vulnreach --no-cache          # skip the cache in ~/.cache/vulnreach
 ```
-
-The exit code is `1` when anything is called or imported, so you can use it in CI.
 
 Set `GITHUB_TOKEN` (or log in with `gh`) to raise GitHub's rate limit.
 
+## How it works
+
+1. **Vulnerabilities:** `npm audit` for npm projects. For pnpm, yarn and bun, the installed packages are checked against the same npm advisory database.
+2. **Is it loaded?** Follows `import` and `require` from your files through `node_modules`. Covers `.vue` and `.svelte` files and Nuxt or `unplugin-auto-import` auto-imports. Tests and build config are kept apart from app code; `.gitignore`d files are skipped.
+3. **Which functions are vulnerable?** Reads each advisory's fix commit and records the functions it changed.
+4. **Are they called?** Builds a call graph with [Jelly](https://github.com/cs-au-dk/jelly), following calls through other packages.
+
 ## Limits
 
-- npm projects only (pnpm and yarn coming), JavaScript and TypeScript only.
+- JavaScript and TypeScript only. Yarn Plug'n'Play needs `nodeLinker: node-modules`.
+- Nuxt auto-imports need a `.nuxt` folder (`npx nuxi prepare`).
 - The call graph is approximate: it can report calls that never happen, and it misses calls built at runtime.
 - Advisories without a linked fix commit can't go past IMPORTED.
 

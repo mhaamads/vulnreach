@@ -1,6 +1,6 @@
 {
   "name": "vulnreach",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Lists npm vulnerabilities and whether your code actually calls the vulnerable functions",
   "type": "module",
   "bin": {
@@ -17,7 +17,8 @@
   },
   "dependencies": {
     "@babel/parser": "^7.26.0",
-    "@cs-au-dk/jelly": "^0.13.0"
+    "@cs-au-dk/jelly": "^0.13.0",
+    "semver": "^7.8.6"
   },
   "license": "MIT",
   "scripts": {
@@ -34,7 +35,12 @@
     "reachability",
     "static-analysis",
     "call-graph",
-    "cli"
+    "cli",
+    "pnpm",
+    "yarn",
+    "bun",
+    "nuxt",
+    "github-action"
   ],
   "author": "Mhamad Sarkawt"
 }

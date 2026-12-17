@@ -338,7 +338,13 @@ if (toAnalyze.length) {
     child.on('close', (code) => {
       try {
         for (const { vulnerability, paths } of JSON.parse(readFileSync(csFile, 'utf8'))) {
-          for (const a of v.advisories) if (a.url === vulnerability.npm?.url) { a.status = 2; a.stacks.push(...paths.stacks); }
+          // each Jelly result is for one vulnerable function (its location), so every stack knows which function it reaches
+          const l = vulnerability.loc;
+          for (const a of v.advisories) if (a.url === vulnerability.npm?.url) {
+            const t = (a.targets || []).find((x) => x.filename === l?.filename && x.start.line === l.start?.line && x.start.column === l.start?.column);
+            a.status = 2;
+            a.stacks.push(...paths.stacks.map((st) => ({ st, fn: t?.name })));
+          }
         }
       } catch {
         v.jellyError = /heap out of memory/.test(out) ? 'out of memory (too large for the call graph)'
@@ -373,12 +379,13 @@ for (const v of vulns) {
     a.calls = [];
     if (a.status === 2) {
       const seen = new Map();
-      for (const st of [...a.stacks].sort((x, y) => x.length - y.length)) {
+      for (const { st, fn } of [...a.stacks].sort((x, y) => x.st.length - y.st.length)) {
         if (/\brequire\s*\(|^\s*import\b/.test(srcLine(st[0]))) continue; // loading a module is not calling it
+        if (st[0].sourceLocation.start.line > read(realFile(st[0].sourceLocation.filename)).split('\n').length) continue; // an import we added for an auto-import
         const file = key(realFile(st[0].sourceLocation.filename)), line = st[0].sourceLocation.start.line, k = `${file}:${line}`;
-        if (seen.has(k)) continue;
         const via = [...new Set(st.slice(1).map((fr) => fr.package))].filter((p) => p !== st[0].package && p !== v.name);
-        seen.set(k, { file, line, via, functions: fns });
+        const site = seen.get(k) ?? seen.set(k, { file, line, via, functions: [] }).get(k); // via: shortest path
+        for (const f of fn ? [fn] : fns) if (!site.functions.includes(f)) site.functions.push(f);
       }
       a.calls = [...seen.values()];
       if (!a.calls.length) a.status = 1; // only reached by loading the module
@@ -392,7 +399,7 @@ for (const v of vulns) {
       : !a.commits.length ? 'no fix commit linked, so the vulnerable function is unknown'
       : !fns.length ? 'the fixed functions were not found in your installed version'
       : v.jellyError ? `call analysis failed: ${v.jellyError}`
-      : `${fns.map((f) => `${f}()`).join(', ')} never called`;
+      : `no call to ${fns.map((f) => `${f}()`).join(', ')} found`;
   }
   v.calls = [...sites.values()];
   v.status = Math.max(...v.advisories.map((a) => a.status));
@@ -475,5 +482,6 @@ function printText() {
   console.log(`\n${vulns.length} vulnerable packages: ${color('1;31', `${count(2)} called`)}, ${color('1;33', `${count(1)} imported`)}, ${count(0)} not reachable`);
   if (dependents > 0) console.log(dim(`npm audit shows ${auditTotal}: these ${vulns.length} plus ${dependents} that only depend on them and clear up once these are fixed.`));
   if (count(2)) console.log(dim('Calls come from a static call graph and can over-report. Check a path before acting on it.'));
+  if (count(1)) console.log(dim('IMPORTED means no vulnerable call was found, not that the package is safe. Fix those too when you can.'));
   for (const n of notes) console.log(color(33, n));
 }

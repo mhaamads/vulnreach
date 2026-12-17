@@ -34,7 +34,7 @@ NOT REACHABLE  minimist  critical  1.0.0 - 1.2.5
 | Status | Meaning |
 |---|---|
 | **CALLED** | Your code calls the vulnerable function. Fix this first. |
-| **IMPORTED** | The package is loaded, but no vulnerable call was found, or it's only used by tests and build config. |
+| **IMPORTED** | The package is loaded, but no vulnerable call was found, or it's only used by tests and build config. This is not proof it's safe: the call graph can miss calls. |
 | **NOT REACHABLE** | Installed, but never imported. |
 
 ## Why

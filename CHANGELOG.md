@@ -4,6 +4,8 @@
 
 - `--prepare` runs the project's own `nuxi prepare`, so Nuxt auto-imports are known without a manual step. Opt-in, because it loads your `nuxt.config` and modules.
 - When no fix commit or version diff names the vulnerable functions, names mentioned in the advisory text are used, labeled as a guess.
+- GitHub annotations and SARIF use paths from the repository root, so they land on the right file when the project is in a subfolder.
+- GitHub releases are created from this changelog.
 
 ## 0.5.1 — 2026-12-17
 

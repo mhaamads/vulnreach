@@ -561,6 +561,9 @@ const failing = vulns.filter((v) => v.advisories.some((a) => a.isNew && !a.ignor
 const exitCode = failOn === 'none' ? 0 : failing.length ? 1 : 0;
 // Exit codes are set, not forced: process.exit() can cut off large output that is still being written to a pipe
 process.exitCode = exitCode;
+// GitHub wants file paths from the repository root, not from the project folder (monorepos, working-directory)
+const gitTop = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: root, encoding: 'utf8' }).stdout?.trim();
+const repoPath = (f) => (gitTop ? posix(relative(realpathSync(gitTop), join(realpathSync(root), f))) : f);
 
 if (process.argv.includes('--sarif')) {
   // SARIF 2.1.0 for GitHub code scanning: one result per vulnerable call (error), one per import (warning)
@@ -571,7 +574,7 @@ if (process.argv.includes('--sarif')) {
     const id = idOf(a);
     rules.set(id, { id, name: v.name, shortDescription: { text: a.title }, helpUri: a.url,
       properties: { 'security-severity': score[a.severity] || '5.0', tags: ['security', 'dependency'] } });
-    const at = (file, line) => ({ physicalLocation: { artifactLocation: { uri: file }, region: { startLine: line } } });
+    const at = (file, line) => ({ physicalLocation: { artifactLocation: { uri: repoPath(file) }, region: { startLine: line } } });
     if (a.status === 2) for (const c of a.calls) {
       results.push({ ruleId: id, level: 'error', locations: [at(c.file, c.line)],
         message: { text: `Reaches vulnerable code in ${v.name}: ${c.functions.map((f) => `${f}()`).join(', ')}. ${a.title}` } });
@@ -608,7 +611,7 @@ if (process.env.GITHUB_ACTIONS === 'true' && !process.argv.includes('--json') &&
   for (const v of vulns.filter((x) => x.status === 2)) {
     const hit = v.advisories.filter((a) => a.status === 2);
     for (const c of v.calls.slice(0, 10)) {
-      console.log(`::error file=${prop(c.file)},line=${c.line},title=${prop(`vulnreach: ${v.name} (${v.severity})`)}::${msg(
+      console.log(`::error file=${prop(repoPath(c.file))},line=${c.line},title=${prop(`vulnreach: ${v.name} (${v.severity})`)}::${msg(
         `This line reaches vulnerable code in ${v.name}: ${c.functions.map((f) => `${f}()`).join(', ')}\n${hit.map((a) => `${idOf(a)} ${a.title}`).join('\n')}${fixText(v) ? `\nFix: ${fixText(v)}` : ''}`)}`);
     }
   }

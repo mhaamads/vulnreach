@@ -41,8 +41,8 @@ let regReport; try { regReport = JSON.parse(reg.stdout); } catch {}
 checks.push([regReport && verdicts(regReport) === verdicts(report), 'pnpm/yarn/bun mode gives the same verdicts as npm audit mode']);
 // --sarif: findings for GitHub code scanning
 let sarif; try { sarif = JSON.parse(run(process.execPath, [join(here, '..', 'index.js'), '--sarif']).stdout); } catch {}
-checks.push([sarif?.runs?.[0]?.results?.some((x) => x.level === 'error' && x.locations[0].physicalLocation.artifactLocation.uri === 'src/app.js'
-  && x.locations[0].physicalLocation.region.startLine === 5), '--sarif reports the call at src/app.js:5']);
+checks.push([sarif?.runs?.[0]?.results?.some((x) => x.level === 'error' && x.locations[0].physicalLocation.artifactLocation.uri === 'test/fixture/src/app.js'
+  && x.locations[0].physicalLocation.region.startLine === 5), '--sarif reports the call at src/app.js:5, with the path from the repository root']);
 // entry-point hint: nothing imports src/auto.js
 checks.push([(pkg('lodash').calls || []).some((c) => c.file === 'src/auto.js' && c.fileNotImported), 'call sites in files nothing imports are flagged']);
 // --baseline: the same results again are nothing new, so the run passes

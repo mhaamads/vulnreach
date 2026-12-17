@@ -76,14 +76,38 @@ jobs:
 
 The run summary gets a table of every vulnerable package.
 
+To see findings in the **Security → Code scanning** tab instead, upload SARIF:
+
+```yaml
+      - run: npx vulnreach --sarif > vulnreach.sarif || true
+      - uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: vulnreach.sarif
+```
+
 ## Options
 
 ```bash
 npx vulnreach --json              # machine-readable output
+npx vulnreach --sarif             # for GitHub code scanning
 npx vulnreach --fail-on called    # exit 1 only for vulnerable calls
+npx vulnreach --baseline b.json   # fail only on findings not in b.json
 npx vulnreach --pm pnpm           # choose when you have several lockfiles
 npx vulnreach --no-cache          # skip the cache in ~/.cache/vulnreach
 ```
+
+Create a baseline with `npx vulnreach --json > b.json`, so CI fails only on new problems.
+
+### Accepting a risk
+
+List it in `.vulnreachignore`, by advisory or package, with an optional end date:
+
+```
+GHSA-37g9-w4hg-h9qr  until 2027-03-01  # ws is dev-server only
+minimatch                              # lint tooling only
+```
+
+After the date, the finding counts again.
 
 Set `GITHUB_TOKEN` (or log in with `gh`) to raise GitHub's rate limit.
 
@@ -91,15 +115,27 @@ Set `GITHUB_TOKEN` (or log in with `gh`) to raise GitHub's rate limit.
 
 1. **Vulnerabilities:** `npm audit` for npm projects. For pnpm, yarn and bun, the installed packages are checked against the same npm advisory database.
 2. **Is it loaded?** Follows `import` and `require` from your files through `node_modules`. Covers `.vue` and `.svelte` files and Nuxt or `unplugin-auto-import` auto-imports. Tests and build config are kept apart from app code; `.gitignore`d files are skipped.
-3. **Which functions are vulnerable?** Reads each advisory's fix commit and records the functions it changed.
+3. **Which functions are vulnerable?** Reads each advisory's fix commit and records the functions it changed. With no usable commit, it compares your installed version with the first fixed release (`npm diff`).
 4. **Are they called?** Builds a call graph with [Jelly](https://github.com/cs-au-dk/jelly), following calls through other packages.
+
+## Accuracy
+
+`npm run benchmark` runs 10 small projects where the right answer is known from the advisory:
+
+| | Result |
+|---|---|
+| Vulnerable calls found | 6 of 6 |
+| False alarms on safe code | 2 of 4 (`semver.valid()`, `bodyParser.json()`) |
+
+vulnreach leans toward reporting a call rather than missing one.
 
 ## Limits
 
 - JavaScript and TypeScript only. Yarn Plug'n'Play needs `nodeLinker: node-modules`.
 - Nuxt auto-imports need a `.nuxt` folder (`npx nuxi prepare`).
 - The call graph is approximate: it can report calls that never happen, and it misses calls built at runtime.
-- Advisories without a linked fix commit can't go past IMPORTED.
+- If neither a fix commit nor a same-major version diff identifies the vulnerable functions, the advisory stays IMPORTED.
+- Call sites in files no other file imports are marked: they may be entry points or dead code.
 
 ## License
 

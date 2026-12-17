@@ -1,6 +1,6 @@
 {
   "name": "vulnreach",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Lists npm vulnerabilities and whether your code actually calls the vulnerable functions",
   "type": "module",
   "bin": {
@@ -22,7 +22,8 @@
   },
   "license": "MIT",
   "scripts": {
-    "test": "node test/selfcheck.js"
+    "test": "node test/selfcheck.js",
+    "benchmark": "node test/benchmark.js"
   },
   "repository": {
     "type": "git",

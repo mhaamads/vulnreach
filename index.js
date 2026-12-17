@@ -8,7 +8,7 @@ import { builtinModules, createRequire } from 'node:module';
 import { tmpdir, homedir } from 'node:os';
 import { parse } from '@babel/parser';
 import semver from 'semver';
-import { fixedFunctions, eachFunction, PARSE_OPTS } from './fixdiff.js';
+import { fixedFunctions, versionDiffFunctions, eachFunction, PARSE_OPTS } from './fixdiff.js';
 
 const root = process.cwd();
 const die = (msg) => { console.error(msg); process.exit(2); };
@@ -191,7 +191,9 @@ const kind = (f) => (TOOLING.test(key(f)) ? 'config' : TEST.test(key(f)) ? 'test
 // Walk the graph from every package your files import, app code first, so the path shown is an app path when one exists
 const reached = new Map(); // package key -> import chain [your file, package, ..., package]
 const usedBy = new Map();  // package key -> Set(your files whose imports lead to it)
-const label = (k) => k.split('node_modules/').pop();
+const pkgCache = new Map();
+const pkgAt = (k) => pkgCache.get(k) ?? pkgCache.set(k, (() => { try { return JSON.parse(read(join(root, k, 'package.json'))); } catch { return {}; } })()).get(k);
+const label = (k) => pkgAt(k).name || k.split('node_modules/').pop(); // Jelly matches packages by this name
 for (const want of ['app', 'test', 'config']) {
   for (const [top, fs] of importersOf) {
     const mine = [...fs].filter((f) => kind(f) === want);
@@ -222,11 +224,13 @@ async function cached(name, maxAgeDays, compute) {
 }
 let token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
 if (!token) token = spawnSync('gh', ['auth', 'token'], { encoding: 'utf8' }).stdout?.trim() || undefined;
+let rateLimited = 0;
 async function fixCommits(a) {
   const id = String(a.url).split('/').pop();
   return cached(`advisory-${id}`, 7, async () => {
   try {
     const r = await fetch(`https://api.github.com/advisories/${id}`, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+    if (r.status === 403 || r.status === 429) rateLimited++;
     if (!r.ok) return null; // rate-limited (60/h without a token) or offline
     const refs = (await r.json()).references || [];
     // ponytail: first 3 commits; advisories often list the same fix backported to many branches
@@ -254,9 +258,38 @@ function locate(pkgDir, file, names) {
   return out;
 }
 
-step('Reading fix commits...');
-const pkgCache = new Map();
-const pkgAt = (k) => pkgCache.get(k) ?? pkgCache.set(k, (() => { try { return JSON.parse(read(join(root, k, 'package.json'))); } catch { return {}; } })()).get(k);
+// Fallback when no fix commit helps: npm diff between your installed version and the lowest fixed release.
+// The diff's old side is your installed code, so changed lines map straight onto functions you have.
+const versionsOf = new Map();
+const registryVersions = (name) => versionsOf.get(name) ?? versionsOf.set(name,
+  fetch(`https://registry.npmjs.org/${name.replace('/', '%2f')}`, { headers: { accept: 'application/vnd.npm.install-v1+json' } })
+    .then((r) => (r.ok ? r.json() : null)).then((j) => Object.keys(j?.versions || {})).catch(() => [])).get(name);
+const sh = (cmd, args) => new Promise((done) => {
+  const child = spawn(cmd, args, { cwd: tmpdir(), shell: process.platform === 'win32' });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.on('close', (code) => done({ code, out }));
+  child.on('error', () => done({ code: -1, out }));
+});
+async function versionDiffTargets(name, node, range) {
+  const installed = pkgAt(node).version;
+  if (!installed || !semver.validRange(range)) return [];
+  const fixed = (await registryVersions(name)).filter((x) => !semver.prerelease(x) && semver.gt(x, installed)
+    && !semver.satisfies(x, range, { includePrerelease: true })).sort(semver.compare)[0];
+  // Across a major version (minor for 0.x) the diff is a rewrite, not a fix: every function looks changed
+  if (!fixed || semver.major(fixed) !== semver.major(installed) || (semver.major(installed) === 0 && semver.minor(fixed) !== semver.minor(installed))) return [];
+  const byFile = await cached(`npmdiff-${name}-${installed}-${fixed}`, Infinity, async () => {
+    const r = await sh('npm', ['diff', `--diff=${name}@${installed}`, `--diff=${name}@${fixed}`, '--diff-unified=0']);
+    if (r.code !== 0) return null; // offline or registry error: not cached
+    const m = versionDiffFunctions(r.out, (f) => read(join(root, node, f)));
+    return Object.fromEntries([...m].map(([f, n]) => [f, [...n]]));
+  });
+  // ponytail: a version jump that changes over 40 functions says little about which one is vulnerable; treated as unknown
+  if (!byFile || new Set(Object.values(byFile).flat()).size > 40) return [];
+  return Object.entries(byFile).flatMap(([f, n]) => locate(join(root, node), f, new Set(n)));
+}
+
+step('Finding vulnerable functions...');
 const SEV = { critical: 0, high: 1, moderate: 2, low: 3, info: 4 };
 const vulns = await Promise.all(Object.values(report.vulnerabilities || {})
   .filter((v) => v.via.some((x) => typeof x === 'object')) // the package that actually has the advisory
@@ -268,10 +301,11 @@ const vulns = await Promise.all(Object.values(report.vulnerabilities || {})
     const advisories = await Promise.all(v.via.filter((x) => typeof x === 'object').map(async (a) => {
       if (!node) return { ...a, status: 0 };
       const commits = await fixCommits(a);
-      const targets = [];
+      let targets = [], functionsFrom = 'fix commit';
       for (const c of commits || []) for (const [file, names] of await fixed(c)) targets.push(...locate(join(root, node), file, names));
+      if (!targets.length) { targets = await versionDiffTargets(v.name, node, a.range); functionsFrom = 'version diff'; }
       const uniq = [...new Map(targets.map((t) => [`${t.filename}:${t.start.line}:${t.start.column}`, t])).values()];
-      return { ...a, commits, targets: uniq, status: 1, stacks: [] };
+      return { ...a, commits, targets: uniq, functionsFrom: uniq.length ? functionsFrom : null, status: 1, stacks: [] };
     }));
     return { ...v, node, chain: node && reached.get(node), advisories };
   }));
@@ -289,6 +323,7 @@ function scriptOnly(src) { // blank everything outside <script> blocks, keeping 
   return lines.join('\n');
 }
 // Only your app files are analyzed; a package reached only from tests or config can't run in production
+if (rateLimited) notes.push(`GitHub's rate limit was hit, so ${rateLimited} advisories weren't checked for vulnerable functions. Set GITHUB_TOKEN or run \`gh auth login\`.`);
 const toAnalyze = [];
 for (const v of vulns) {
   if (!v.node) continue;
@@ -330,7 +365,7 @@ if (toAnalyze.length) {
     const vFile = join(tmp, `v${i}.json`), csFile = join(tmp, `cs${i}.json`);
     writeFileSync(vFile, JSON.stringify(input));
     const child = spawn(process.execPath, ['--max-old-space-size=8192', jelly, '-b', base, '-v', vFile, '--callstacks-json', csFile,
-      '--no-print-progress', '--no-tty', '-l', 'error', '-i', '120', '--ignore-unresolved', '--include-packages', ...v.chain.slice(1),
+      '--no-print-progress', '--no-tty', '-l', 'warn', '-i', '120', '--ignore-unresolved', '--include-packages', ...v.chain.slice(1),
       '--', ...v.entries.map((f) => mirrored.get(f))], { cwd: mirror });
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
@@ -350,6 +385,8 @@ if (toAnalyze.length) {
         v.jellyError = /heap out of memory/.test(out) ? 'out of memory (too large for the call graph)'
           : out.split('\n').find((l) => /error/i.test(l))?.trim() || `exit ${code}`;
       }
+      // Jelly stops at the time limit and writes what it found so far: say so instead of looking complete
+      if (/Time limit reached/.test(out)) v.jellyError = 'timed out after 120s, so a call may have been missed';
       done();
     });
   });
@@ -395,17 +432,65 @@ for (const v of vulns) {
       }
     }
     if (a.status === 1) a.reason = v.tooling ? `only used by ${v.tooling}, not your app code`
-      : a.commits === null ? 'could not read the advisory (set GITHUB_TOKEN or log in with `gh`)'
-      : !a.commits.length ? 'no fix commit linked, so the vulnerable function is unknown'
-      : !fns.length ? 'the fixed functions were not found in your installed version'
+      : !fns.length ? (a.commits === null ? 'could not read the advisory (set GITHUB_TOKEN or log in with `gh`)'
+        : 'could not tell which functions are vulnerable (no usable fix commit or version diff)')
       : v.jellyError ? `call analysis failed: ${v.jellyError}`
       : `no call to ${fns.map((f) => `${f}()`).join(', ')} found`;
   }
   v.calls = [...sites.values()];
   v.status = Math.max(...v.advisories.map((a) => a.status));
 }
-vulns.sort((a, b) => b.status - a.status || SEV[a.severity] - SEV[b.severity]);
+const idOf = (a) => String(a.url).split('/').pop();
 const STATUS = ['not-reachable', 'imported', 'called'];
+const STATUS_RANK = Object.fromEntries(STATUS.map((x, i) => [x, i]));
+
+// .vulnreachignore: accepted risks, one per line: <GHSA id or package> [until YYYY-MM-DD] [# reason]
+const ignored = [];
+for (const line of read(join(root, '.vulnreachignore')).split('\n')) {
+  const [rule, reason = ''] = line.split('#').map((x) => x.trim());
+  if (!rule) continue;
+  const [target, , until] = rule.split(/\s+/);
+  const today = new Date().toISOString().slice(0, 10);
+  if (until && until < today) { notes.push(`.vulnreachignore: ${target} expired on ${until}, so it counts again.`); continue; }
+  for (const v of vulns) for (const a of v.advisories) {
+    if (target === idOf(a) || target === v.name) a.ignored = `${reason || 'no reason given'}${until ? `, until ${until}` : ''}`;
+  }
+}
+for (let i = vulns.length - 1; i >= 0; i--) {
+  const v = vulns[i], open = v.advisories.filter((a) => !a.ignored);
+  if (!open.length) { ignored.push(v); vulns.splice(i, 1); continue; }
+  if (open.length < v.advisories.length) v.status = Math.max(...open.map((a) => a.status));
+}
+
+// --baseline <file from an earlier --json run>: only findings that are new compared to it fail the run
+const baselineFile = arg('--baseline');
+const baseline = new Map(); // "package|advisory" -> { status, files }
+if (baselineFile) {
+  let old; try { old = JSON.parse(read(resolve(root, baselineFile))); } catch { die(`Can't read baseline ${baselineFile}: run \`npx vulnreach --json > ${baselineFile}\` to create it.`); }
+  for (const p of old.packages || []) for (const a of p.advisories || []) {
+    baseline.set(`${p.name}|${a.id}`, { status: STATUS_RANK[a.status] ?? 0, files: new Set((a.calls || []).map((c) => c.file)) });
+  }
+}
+for (const v of vulns) for (const a of v.advisories) {
+  const b = baseline.get(`${v.name}|${idOf(a)}`);
+  a.isNew = !baselineFile ? true : !b || a.status > b.status || (a.status === 2 && a.calls.some((c) => !b.files.has(c.file)));
+}
+
+// Hint for call sites in files nothing else imports: an entry point, or dead code
+// ponytail: matches import paths by file name only; framework folders and .vue/.svelte are never flagged
+const referenced = new Set();
+for (const f of sourceFiles) for (const m of read(f).matchAll(RE)) {
+  const spec = m[1] || m[2] || m[3];
+  if (/^[./~@#]/.test(spec)) { const parts = spec.replace(/\.[cm]?[jt]sx?$|\.vue$/, '').split('/'); referenced.add(parts.at(-1) === 'index' ? parts.at(-2) : parts.at(-1)); }
+}
+const FRAMEWORK = /(^|\/)(pages|layouts|components|plugins|middleware|server|api|routes|composables|utils|stores)\//;
+const mainFiles = new Set(Object.values(pkgAt('.') || {}).flatMap((x) => (typeof x === 'string' ? [x] : [])).map((x) => x.replace(/^\.\//, '')));
+for (const v of vulns) for (const c of v.calls) {
+  const base = c.file.split('/').pop().replace(/\.[^.]+$/, ''), name = base === 'index' ? c.file.split('/').at(-2) : base;
+  c.fileNotImported = !referenced.has(name) && !FRAMEWORK.test(c.file) && !/\.(vue|svelte)$/.test(c.file) && !mainFiles.has(c.file);
+}
+
+vulns.sort((a, b) => b.status - a.status || SEV[a.severity] - SEV[b.severity]);
 const fixText = (v) => pm !== 'npm' ? { pnpm: 'pnpm audit --fix', bun: 'bun audit fix', yarn: has('.yarnrc.yml') ? `yarn up -R ${v.name}` : `yarn upgrade ${v.name}` }[pm]
   : !v.fixAvailable ? null : v.fixAvailable === true ? 'npm audit fix' : `upgrade ${v.fixAvailable.name} to ${v.fixAvailable.version}`;
 const count = (s) => vulns.filter((v) => v.status === s).length;
@@ -414,12 +499,34 @@ const auditTotal = Object.keys(report.vulnerabilities || {}).length, dependents 
 // --fail-on: what makes the exit code 1. called = only vulnerable calls; imported (default) = calls or imports; none = never
 const failOn = arg('--fail-on') || 'imported';
 if (!['called', 'imported', 'none'].includes(failOn)) die(`Unknown --fail-on ${failOn}. Use called, imported or none.`);
-const exitCode = failOn === 'none' ? 0 : failOn === 'called' ? (count(2) ? 1 : 0) : (count(2) || count(1) ? 1 : 0);
-const idOf = (a) => String(a.url).split('/').pop();
+const failing = vulns.filter((v) => v.advisories.some((a) => a.isNew && !a.ignored && a.status >= (failOn === 'called' ? 2 : 1)));
+const exitCode = failOn === 'none' ? 0 : failing.length ? 1 : 0;
 // Exit codes are set, not forced: process.exit() can cut off large output that is still being written to a pipe
 process.exitCode = exitCode;
 
-if (process.argv.includes('--json')) {
+if (process.argv.includes('--sarif')) {
+  // SARIF 2.1.0 for GitHub code scanning: one result per vulnerable call (error), one per import (warning)
+  const score = { critical: '9.5', high: '8.0', moderate: '5.5', low: '3.0', info: '1.0' };
+  const rules = new Map(), results = [];
+  for (const v of vulns) for (const a of v.advisories) {
+    if (!a.status) continue;
+    const id = idOf(a);
+    rules.set(id, { id, name: v.name, shortDescription: { text: a.title }, helpUri: a.url,
+      properties: { 'security-severity': score[a.severity] || '5.0', tags: ['security', 'dependency'] } });
+    const at = (file, line) => ({ physicalLocation: { artifactLocation: { uri: file }, region: { startLine: line } } });
+    if (a.status === 2) for (const c of a.calls) {
+      results.push({ ruleId: id, level: 'error', locations: [at(c.file, c.line)],
+        message: { text: `Reaches vulnerable code in ${v.name}: ${c.functions.map((f) => `${f}()`).join(', ')}. ${a.title}` } });
+    } else if (v.chain) {
+      results.push({ ruleId: id, level: 'warning', locations: [at(v.chain[0], 1)],
+        message: { text: `Imports ${v.name}, which has ${a.title}. ${a.reason || ''}`.trim() } });
+    }
+  }
+  console.log(JSON.stringify({
+    $schema: 'https://json.schemastore.org/sarif-2.1.0.json', version: '2.1.0',
+    runs: [{ tool: { driver: { name: 'vulnreach', informationUri: 'https://github.com/mhaamads/vulnreach', rules: [...rules.values()] } }, results }],
+  }, null, 2));
+} else if (process.argv.includes('--json')) {
   console.log(JSON.stringify({
     notes,
     summary: { vulnerable: vulns.length, called: count(2), imported: count(1), notReachable: count(0), dependentsOnly: dependents, npmAuditTotal: auditTotal },
@@ -428,14 +535,16 @@ if (process.argv.includes('--json')) {
       importPath: v.chain || null, fix: fixText(v), calls: v.calls,
       advisories: v.advisories.map((a) => ({
         id: idOf(a), title: a.title, url: a.url, severity: a.severity,
-        status: STATUS[a.status], ...(a.reason && { reason: a.reason }), calls: a.calls,
+        status: STATUS[a.status], ...(a.reason && { reason: a.reason }), functionsFrom: a.functionsFrom || null,
+        ...(baselineFile && { new: a.isNew }), calls: a.calls,
       })),
     })),
+    ignored: ignored.map((v) => ({ name: v.name, advisories: v.advisories.map((a) => ({ id: idOf(a), reason: a.ignored })) })),
   }, null, 2));
 } else printText();
 
 // On GitHub Actions: mark each vulnerable call on its line in the pull request, and add a table to the run summary
-if (process.env.GITHUB_ACTIONS === 'true' && !process.argv.includes('--json')) {
+if (process.env.GITHUB_ACTIONS === 'true' && !process.argv.includes('--json') && !process.argv.includes('--sarif')) {
   const prop = (x) => String(x).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C');
   const msg = (x) => String(x).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
   for (const v of vulns.filter((x) => x.status === 2)) {
@@ -458,15 +567,16 @@ if (process.env.GITHUB_ACTIONS === 'true' && !process.argv.includes('--json')) {
 }
 
 function printText() {
-  if (!vulns.length) { console.log(color(32, 'No known vulnerabilities.')); return; }
+  if (!vulns.length) { console.log(color(32, ignored.length ? `No known vulnerabilities (${ignored.length} ignored by .vulnreachignore).` : 'No known vulnerabilities.')); return; }
   const LABEL = [color(90, 'NOT REACHABLE'), color('1;33', 'IMPORTED'), color('1;31', 'CALLED')];
   const SEVC = { critical: '1;31', high: 31, moderate: 33, low: 90, info: 90 };
   const dim = (x) => color(90, x);
   for (const v of vulns) {
-    console.log(`\n${LABEL[v.status]}  ${color(1, v.name)}  ${color(SEVC[v.severity], v.severity)}  ${dim(v.range)}`);
+    const isNew = baselineFile && v.advisories.some((a) => a.isNew && a.status) ? color('1;35', '  NEW') : '';
+    console.log(`\n${LABEL[v.status]}  ${color(1, v.name)}  ${color(SEVC[v.severity], v.severity)}  ${dim(v.range)}${isNew}`);
     console.log(`  path   ${v.chain ? v.chain.join(' → ') : dim('nothing in your code imports it')}`);
     for (const [i, c] of v.calls.slice(0, 5).entries()) {
-      console.log(`  ${i ? '      ' : color(31, 'calls ')} ${c.file}:${c.line}${c.via.length ? dim(` → ${c.via.join(' → ')}`) : ''} → ${c.functions.map((f) => `${f}()`).join(', ')}`);
+      console.log(`  ${i ? '      ' : color(31, 'calls ')} ${c.file}:${c.line}${c.via.length ? dim(` → ${c.via.join(' → ')}`) : ''} → ${c.functions.map((f) => `${f}()`).join(', ')}${c.fileNotImported ? dim('  (no other file imports this one: entry point or unused?)') : ''}`);
     }
     if (v.calls.length > 5) console.log(dim(`         +${v.calls.length - 5} more call sites (see --json)`));
     const reasons = new Set(v.advisories.map((a) => a.reason));
@@ -483,5 +593,7 @@ function printText() {
   if (dependents > 0) console.log(dim(`npm audit shows ${auditTotal}: these ${vulns.length} plus ${dependents} that only depend on them and clear up once these are fixed.`));
   if (count(2)) console.log(dim('Calls come from a static call graph and can over-report. Check a path before acting on it.'));
   if (count(1)) console.log(dim('IMPORTED means no vulnerable call was found, not that the package is safe. Fix those too when you can.'));
+  if (baselineFile) console.log(failing.length ? color('1;35', `${failing.length} package(s) with findings that are not in the baseline.`) : color(32, 'Nothing new compared to the baseline.'));
+  if (ignored.length) console.log(dim(`Ignored by .vulnreachignore: ${ignored.map((v) => `${v.name} (${v.advisories[0].ignored})`).join(', ')}`));
   for (const n of notes) console.log(color(33, n));
 }

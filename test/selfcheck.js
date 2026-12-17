@@ -1,7 +1,7 @@
 // End-to-end self-check: runs vulnreach on a fixture with known vulnerable packages.
 // Needs network (npm registry + GitHub). Run: npm test
 import { spawnSync } from 'node:child_process';
-import { existsSync, copyFileSync } from 'node:fs';
+import { existsSync, copyFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
@@ -36,6 +36,25 @@ const reg = run(process.execPath, [join(here, '..', 'index.js'), '--no-cache', '
 const verdicts = (rep) => rep.packages.map((p) => `${p.name}:${p.status}`).sort().join(' ');
 let regReport; try { regReport = JSON.parse(reg.stdout); } catch {}
 checks.push([regReport && verdicts(regReport) === verdicts(report), 'pnpm/yarn/bun mode gives the same verdicts as npm audit mode']);
+// --sarif: findings for GitHub code scanning
+let sarif; try { sarif = JSON.parse(run(process.execPath, [join(here, '..', 'index.js'), '--sarif']).stdout); } catch {}
+checks.push([sarif?.runs?.[0]?.results?.some((x) => x.level === 'error' && x.locations[0].physicalLocation.artifactLocation.uri === 'src/app.js'
+  && x.locations[0].physicalLocation.region.startLine === 5), '--sarif reports the call at src/app.js:5']);
+// entry-point hint: nothing imports src/auto.js
+checks.push([(pkg('lodash').calls || []).some((c) => c.file === 'src/auto.js' && c.fileNotImported), 'call sites in files nothing imports are flagged']);
+// --baseline: the same results again are nothing new, so the run passes
+const baseFile = join(fixture, 'baseline.json');
+writeFileSync(baseFile, r.stdout);
+checks.push([run(process.execPath, [join(here, '..', 'index.js'), '--baseline', 'baseline.json']).status === 0, '--baseline: nothing new means exit code 0']);
+const withoutLodash = JSON.parse(r.stdout); withoutLodash.packages = withoutLodash.packages.filter((p) => p.name !== 'lodash');
+writeFileSync(baseFile, JSON.stringify(withoutLodash));
+checks.push([run(process.execPath, [join(here, '..', 'index.js'), '--baseline', 'baseline.json']).status === 1, '--baseline: a finding missing from the baseline fails the run']);
+// .vulnreachignore: an accepted risk leaves the results; an expired one counts again
+writeFileSync(join(fixture, '.vulnreachignore'), 'minimist  # only in tests\nqs until 2000-01-01  # expired\n');
+let ign; try { ign = JSON.parse(run(process.execPath, [join(here, '..', 'index.js'), '--json']).stdout); } catch {}
+rmSync(join(fixture, '.vulnreachignore')); rmSync(baseFile);
+checks.push([ign && ign.ignored.some((p) => p.name === 'minimist') && !ign.packages.some((p) => p.name === 'minimist')
+  && ign.packages.some((p) => p.name === 'qs') && ign.notes.some((n) => /expired/.test(n)), '.vulnreachignore hides minimist; the expired qs entry counts again']);
 let failed = 0;
 for (const [ok, what] of checks) { console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}`); if (!ok) failed++; }
 if (failed) { console.log('\n--- output ---\n' + r.stdout + r.stderr); process.exit(1); }

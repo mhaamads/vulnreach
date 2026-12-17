@@ -28,6 +28,8 @@ const checks = [
   [pkg('qs').status === 'called' && pkg('qs').importPath[0] === 'src/app.js', 'qs found through the app, though a config file imports it first'],
   [pkg('minimist').status === 'imported' && /only used by 1 test file/.test(pkg('minimist').advisories[0].reason), 'minimist only used by a test file'],
   [call('lodash', 3, 'template', 'src/auto.js'), 'auto-imported template() with no import line is found'],
+  [pkg('lodash').fix === 'npm install lodash@^4.18.0' && pkg('lodash').fixedIn === '4.18.0', 'fix: lowest version that fixes every lodash advisory'],
+  [pkg('qs').fix === 'npm audit fix' && /6\.7\.0 → /.test(pkg('qs').fixNote), 'fix: indirect qs names the version it moves from'],
   [report.summary.called === 3, 'summary counts 3 called packages'],
   [r.status === 1, 'exit code is 1 when something is called'],
 ];

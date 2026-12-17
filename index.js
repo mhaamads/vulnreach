@@ -80,7 +80,7 @@ if (pm === 'npm') {
     const hits = advisories.filter((a) => [...query[name]].some((v) => semver.satisfies(v, a.vulnerable_versions, { includePrerelease: true })));
     if (!hits.length) continue;
     report.vulnerabilities[name] = {
-      name, via: hits.map((a) => ({ title: a.title, url: a.url, severity: a.severity, range: a.vulnerable_versions })),
+      name, installed: [...query[name]], via: hits.map((a) => ({ title: a.title, url: a.url, severity: a.severity, range: a.vulnerable_versions })),
       severity: hits.map((a) => a.severity).sort((x, y) => SEVERITY.indexOf(y) - SEVERITY.indexOf(x))[0],
       range: [...new Set(hits.map((a) => a.vulnerable_versions))].join(' || '),
     };
@@ -271,11 +271,15 @@ const sh = (cmd, args) => new Promise((done) => {
   child.on('close', (code) => done({ code, out }));
   child.on('error', () => done({ code: -1, out }));
 });
+// Lowest released version above the installed one that none of the given vulnerable ranges include
+async function firstFixed(name, installed, ranges) {
+  if (!installed || !ranges.every((r) => semver.validRange(r))) return null;
+  return (await registryVersions(name)).filter((x) => !semver.prerelease(x) && semver.gt(x, installed)
+    && !ranges.some((r) => semver.satisfies(x, r, { includePrerelease: true }))).sort(semver.compare)[0] || null;
+}
 async function versionDiffTargets(name, node, range) {
   const installed = pkgAt(node).version;
-  if (!installed || !semver.validRange(range)) return [];
-  const fixed = (await registryVersions(name)).filter((x) => !semver.prerelease(x) && semver.gt(x, installed)
-    && !semver.satisfies(x, range, { includePrerelease: true })).sort(semver.compare)[0];
+  const fixed = await firstFixed(name, installed, [range]);
   // Across a major version (minor for 0.x) the diff is a rewrite, not a fix: every function looks changed
   if (!fixed || semver.major(fixed) !== semver.major(installed) || (semver.major(installed) === 0 && semver.minor(fixed) !== semver.minor(installed))) return [];
   const byFile = await cached(`npmdiff-${name}-${installed}-${fixed}`, Infinity, async () => {
@@ -298,7 +302,11 @@ const vulns = await Promise.all(Object.values(report.vulnerabilities || {})
       const p = pkgAt(k);
       return p.name === v.name && (!semver.validRange(v.range) || semver.satisfies(p.version, v.range, { includePrerelease: true }));
     });
-    const advisories = await Promise.all(v.via.filter((x) => typeof x === 'object').map(async (a) => {
+    const installedVersion = (node && pkgAt(node).version) || (v.nodes?.[0] && pkgAt(v.nodes[0]).version) || v.installed?.[0] || null;
+    const own = v.via.filter((x) => typeof x === 'object');
+    const fixedIn = await firstFixed(v.name, installedVersion, own.map((a) => a.range));
+    const advisories = await Promise.all(own.map(async (a0) => {
+      const a = { ...a0, fixedIn: await firstFixed(v.name, installedVersion, [a0.range]) };
       if (!node) return { ...a, status: 0 };
       const commits = await fixCommits(a);
       let targets = [], functionsFrom = 'fix commit';
@@ -307,7 +315,7 @@ const vulns = await Promise.all(Object.values(report.vulnerabilities || {})
       const uniq = [...new Map(targets.map((t) => [`${t.filename}:${t.start.line}:${t.start.column}`, t])).values()];
       return { ...a, commits, targets: uniq, functionsFrom: uniq.length ? functionsFrom : null, status: 1, stacks: [] };
     }));
-    return { ...v, node, chain: node && reached.get(node), advisories };
+    return { ...v, node, chain: node && reached.get(node), advisories, installedVersion, fixedIn };
   }));
 
 // 4. Call graph: does any call in your code reach a vulnerable function?
@@ -496,8 +504,41 @@ for (const v of vulns) for (const c of v.calls) {
 }
 
 vulns.sort((a, b) => b.status - a.status || SEV[a.severity] - SEV[b.severity]);
-const fixText = (v) => pm !== 'npm' ? { pnpm: 'pnpm audit --fix', bun: 'bun audit fix', yarn: has('.yarnrc.yml') ? `yarn up -R ${v.name}` : `yarn upgrade ${v.name}` }[pm]
-  : !v.fixAvailable ? null : v.fixAvailable === true ? 'npm audit fix' : `upgrade ${v.fixAvailable.name} to ${v.fixAvailable.version}`;
+// Fix suggestion -> { cmd, note }. Checked against the fixed version, version pins in package.json, and whether the
+// package is a direct dependency, instead of repeating the package manager's suggestion blindly
+const pj = pkgAt('.');
+const isDirect = (n) => ['dependencies', 'devDependencies', 'optionalDependencies'].some((f) => pj[f]?.[n]);
+function pinField(n) { // package.json field that pins n: "ws", "ws@8", "a>ws" (pnpm), "**/ws" or "a/ws" (yarn), nested (npm)
+  const matches = (k) => { k = k.replace(/^\*\*\//, '').split('>').pop(); return k === n || k.startsWith(`${n}@`) || k.endsWith(`/${n}`); };
+  const pinned = (o) => Object.entries(o || {}).some(([k, x]) => matches(k) || (x && typeof x === "object" && pinned(x)));
+  return [['overrides', pj.overrides], ['resolutions', pj.resolutions], ['pnpm.overrides', pj.pnpm?.overrides]].find(([, o]) => pinned(o))?.[0];
+}
+function fixFor(v) {
+  const n = v.name, to = v.fixedIn, from = v.installedVersion;
+  if (!to) return { cmd: null, note: 'no fixed version has been released yet' };
+  const pin = pinField(n);
+  if (pin) return { cmd: `change ${n} to ${to} in package.json "${pin}"`, note: `your pin keeps ${from}; ${pm} audit fix won't change it` };
+  const override = { npm: 'overrides', bun: 'overrides', pnpm: 'pnpm.overrides', yarn: 'resolutions' }[pm];
+  const major = from && semver.major(to) > semver.major(from) ? `major jump ${from} → ${to}: packages that use ${n} may break. ` : '';
+  const pinIt = { cmd: `add "${n}": "^${to}" to package.json "${override}"`, note: `${major}its dependents don't allow ${to} yet; test after` };
+  if (isDirect(n)) {
+    const add = { npm: 'npm install', pnpm: 'pnpm add', bun: 'bun add', yarn: has('.yarnrc.yml') ? 'yarn up' : 'yarn upgrade' }[pm];
+    return { cmd: `${add} ${n}@^${to}`, note: semver.major(to) > semver.major(from) ? `major upgrade ${from} → ${to}: check its changelog` : '' };
+  }
+  if (pm === 'npm') {
+    const fa = v.fixAvailable;
+    if (fa === true) return { cmd: 'npm audit fix', note: `updates ${n} ${from} → ${to} or later` };
+    if (fa?.name) { // npm wants to change a direct dependency; say exactly how, and offer the override instead
+      const cur = pkgAt(join('node_modules', fa.name)).version;
+      const kind = cur && semver.valid(fa.version) && semver.lt(fa.version, cur) ? 'downgrade' : 'upgrade';
+      return { cmd: pinIt.cmd, note: `${major}npm audit fix --force would ${kind} ${fa.name} ${cur || ''} → ${fa.version}${fa.isSemVerMajor ? ' (breaking)' : ''}; the override changes only ${n}. Test after` };
+    }
+    return pinIt;
+  }
+  if (pm === 'yarn' && !has('.yarnrc.yml')) return { cmd: pinIt.cmd, note: `${major}yarn 1 has no command to update an indirect dependency; test after` };
+  return { cmd: { pnpm: 'pnpm audit --fix', bun: 'bun audit fix', yarn: `yarn up -R ${n}` }[pm], note: `needs ${n} ${to} or later; if it's blocked, ${pinIt.cmd}` };
+}
+const fixText = (v) => fixFor(v).cmd;
 const count = (s) => vulns.filter((v) => v.status === s).length;
 // npm audit also lists packages with no advisory of their own that only depend on a vulnerable one
 const auditTotal = Object.keys(report.vulnerabilities || {}).length, dependents = auditTotal - vulns.length;
@@ -537,9 +578,9 @@ if (process.argv.includes('--sarif')) {
     summary: { vulnerable: vulns.length, called: count(2), imported: count(1), notReachable: count(0), dependentsOnly: dependents, npmAuditTotal: auditTotal },
     packages: vulns.map((v) => ({
       name: v.name, severity: v.severity, vulnerableRange: v.range, status: STATUS[v.status],
-      importPath: v.chain || null, fix: fixText(v), calls: v.calls,
+      importPath: v.chain || null, installedVersion: v.installedVersion, fixedIn: v.fixedIn, fix: fixFor(v).cmd, fixNote: fixFor(v).note || null, calls: v.calls,
       advisories: v.advisories.map((a) => ({
-        id: idOf(a), title: a.title, url: a.url, severity: a.severity,
+        id: idOf(a), title: a.title, url: a.url, severity: a.severity, fixedIn: a.fixedIn,
         status: STATUS[a.status], ...(a.reason && { reason: a.reason }), functionsFrom: a.functionsFrom || null,
         ...(baselineFile && { new: a.isNew }), calls: a.calls,
       })),
@@ -588,11 +629,12 @@ function printText() {
     const shared = reasons.size === 1 && v.advisories[0].reason;
     if (shared && v.status) console.log(`  note   ${dim(shared)}`);
     for (const a of v.advisories) {
-      console.log(`  ${a.status === 2 ? color(31, '●') : dim('○')} ${dim(idOf(a))}  ${a.title}`);
+      console.log(`  ${a.status === 2 ? color(31, '●') : dim('○')} ${dim(idOf(a))}  ${a.title}${dim(a.fixedIn ? `  · fixed in ${a.fixedIn}` : '  · no fix yet')}`);
       if (a.reason && v.status && !shared) console.log(dim(`                         ${a.reason}`));
     }
-    const fix = fixText(v);
-    if (fix) console.log(`  fix    ${fix}`);
+    const fix = fixFor(v);
+    console.log(`  fix    ${fix.cmd || dim(fix.note)}`);
+    if (fix.cmd && fix.note) console.log(dim(`         ${fix.note}`));
   }
   console.log(`\n${vulns.length} vulnerable packages: ${color('1;31', `${count(2)} called`)}, ${color('1;33', `${count(1)} imported`)}, ${count(0)} not reachable`);
   if (dependents > 0) console.log(dim(`npm audit shows ${auditTotal}: these ${vulns.length} plus ${dependents} that only depend on them and clear up once these are fixed.`));

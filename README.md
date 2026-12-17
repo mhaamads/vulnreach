@@ -27,13 +27,14 @@ Run it at the root of a project with `node_modules` installed. Works with **npm,
 CALLED  qs  high  <=6.16.0
   path   src/app.js → body-parser → qs
   calls  src/app.js:11 → body-parser → parseObject()
-  ● GHSA-hrpp-h998-j3pp  qs vulnerable to Prototype Pollution
+  ● GHSA-hrpp-h998-j3pp  Prototype Pollution  · fixed in 6.7.3
   fix    npm audit fix
+         updates qs 6.7.0 → 6.16.1 or later
 
 IMPORTED  ws  high  8.0.0 - 8.22.2
   path   vite.config.ts → vite → ws
   note   only used by vite.config.ts, not your app code
-  ○ GHSA-37g9-w4hg-h9qr  Memory exhaustion DoS
+  ○ GHSA-37g9-w4hg-h9qr  Memory exhaustion DoS  · fixed in 8.23.0
 
 NOT REACHABLE  minimist  critical  1.0.0 - 1.2.5
   path   nothing in your code imports it
@@ -53,6 +54,8 @@ NOT REACHABLE  minimist  critical  1.0.0 - 1.2.5
 4 vulnerable packages: 0 called, 4 imported, 0 not reachable
 npm audit shows 16: these 4 plus 12 that only depend on them
 ```
+
+Fix suggestions are checked before they're shown: the exact fixed version, whether npm's own fix would be a breaking or downgrading change, and whether a pin in `overrides` or `resolutions` blocks it.
 
 ## Use in CI
 

@@ -365,7 +365,7 @@ if (toAnalyze.length) {
   const runOne = (v, i) => new Promise((done) => {
     const input = v.advisories.flatMap((a) => (a.targets || []).map((t) => ({
       npm: { name: v.name, url: a.url, range: v.range },
-      loc: { filename: t.filename, start: { line: t.start.line, column: t.start.column }, end: { line: t.end.line, column: t.end.column } },
+      loc: { filename: t.filename.split('/').join(sep), start: { line: t.start.line, column: t.start.column }, end: { line: t.end.line, column: t.end.column } },
     })));
     const vFile = join(tmp, `v${i}.json`), csFile = join(tmp, `cs${i}.json`);
     writeFileSync(vFile, JSON.stringify(input));
@@ -381,7 +381,7 @@ if (toAnalyze.length) {
           // each Jelly result is for one vulnerable function (its location), so every stack knows which function it reaches
           const l = vulnerability.loc;
           for (const a of v.advisories) if (a.url === vulnerability.npm?.url) {
-            const t = (a.targets || []).find((x) => x.filename === l?.filename && x.start.line === l.start?.line && x.start.column === l.start?.column);
+            const t = (a.targets || []).find((x) => x.filename === posix(l?.filename || '') && x.start.line === l.start?.line && x.start.column === l.start?.column);
             a.status = 2;
             a.stacks.push(...paths.stacks.map((st) => ({ st, fn: t?.name })));
           }

@@ -1,15 +1,25 @@
+<div align="center">
+
 # vulnreach
 
-[![npm](https://img.shields.io/npm/v/vulnreach)](https://www.npmjs.com/package/vulnreach)
+**Find out which vulnerable dependencies your code actually calls.**
+
+[![npm version](https://img.shields.io/npm/v/vulnreach?color=cb3837)](https://www.npmjs.com/package/vulnreach)
+[![CI](https://github.com/mhaamads/vulnreach/actions/workflows/test.yml/badge.svg)](https://github.com/mhaamads/vulnreach/actions/workflows/test.yml)
+[![node](https://img.shields.io/node/v/vulnreach)](package.json)
 [![license](https://img.shields.io/npm/l/vulnreach)](LICENSE)
 
-**`npm audit` tells you a dependency is vulnerable. vulnreach tells you if your code actually calls the vulnerable part.**
+</div>
+
+`npm audit` tells you a dependency has a vulnerability. It doesn't tell you whether your code ever touches the vulnerable part, so most warnings end up ignored. vulnreach traces each one from your code to the vulnerable function and shows the exact line that reaches it.
+
+## Quick start
 
 ```bash
 npx vulnreach
 ```
 
-Run it at the root of your project. Works with npm, pnpm, yarn and bun.
+Run it at the root of a project with `node_modules` installed. Works with **npm, pnpm, yarn and bun**, and with JavaScript, TypeScript, Vue, Svelte and Nuxt.
 
 ## Example
 
@@ -31,31 +41,24 @@ NOT REACHABLE  minimist  critical  1.0.0 - 1.2.5
 3 vulnerable packages: 1 called, 1 imported, 1 not reachable
 ```
 
-| Status | Meaning |
-|---|---|
-| **CALLED** | Your code calls the vulnerable function. Fix this first. |
-| **IMPORTED** | The package is loaded, but no vulnerable call was found, or it's only used by tests and build config. This is not proof it's safe: the call graph can miss calls. |
-| **NOT REACHABLE** | Installed, but never imported. |
+| Status | Meaning | What to do |
+|---|---|---|
+| 🔴 **CALLED** | Your code calls the vulnerable function, directly or through other packages. | Fix now. |
+| 🟡 **IMPORTED** | The package is loaded, but no vulnerable call was found, or only tests and build config use it. | Fix soon. Not proof it's safe. |
+| ⚪ **NOT REACHABLE** | Installed, but nothing in your code imports it. | Fix when convenient. |
 
-## Why
-
-Most audit warnings don't affect your app. The package is never loaded, only your build tools or tests use it, or your code never calls the vulnerable function. vulnreach sorts them so you fix what matters first, and shows the exact file and line as proof.
-
-### Why the count is lower than `npm audit`
-
-`npm audit` counts every package on the way to a vulnerability. vulnreach counts only the packages that have the vulnerable code.
+**Why fewer findings than `npm audit`?** `npm audit` also counts every package that merely depends on a vulnerable one. vulnreach counts only the packages that contain vulnerable code, and says how the numbers relate:
 
 ```
-npm audit:  16 vulnerabilities
-vulnreach:   4 vulnerable packages
-             npm audit shows 16: these 4 plus 12 that only depend on them
+4 vulnerable packages: 0 called, 4 imported, 0 not reachable
+npm audit shows 16: these 4 plus 12 that only depend on them
 ```
 
-The 12 have no bug of their own. They clear up once the 4 are fixed.
+## Use in CI
 
-## GitHub Action
+### GitHub Action
 
-Checks every pull request and marks each vulnerable call on the line that makes it.
+Fails the check when a pull request contains a vulnerable call, and marks the call on the exact line in the diff. The run summary lists every vulnerable package.
 
 ```yaml
 name: vulnreach
@@ -74,9 +77,9 @@ jobs:
           fail-on: called   # called | imported | none
 ```
 
-The run summary gets a table of every vulnerable package.
+### Code scanning (SARIF)
 
-To see findings in the **Security → Code scanning** tab instead, upload SARIF:
+To show findings in the repository's **Security → Code scanning** tab:
 
 ```yaml
       - run: npx vulnreach --sarif > vulnreach.sarif || true
@@ -85,58 +88,81 @@ To see findings in the **Security → Code scanning** tab instead, upload SARIF:
           sarif_file: vulnreach.sarif
 ```
 
-## Options
+### Fail only on new problems
+
+Save today's results once, commit the file, and compare against it:
 
 ```bash
-npx vulnreach --json              # machine-readable output
-npx vulnreach --sarif             # for GitHub code scanning
-npx vulnreach --fail-on called    # exit 1 only for vulnerable calls
-npx vulnreach --baseline b.json   # fail only on findings not in b.json
-npx vulnreach --pm pnpm           # choose when you have several lockfiles
-npx vulnreach --no-cache          # skip the cache in ~/.cache/vulnreach
+npx vulnreach --json > vulnreach-baseline.json
+npx vulnreach --baseline vulnreach-baseline.json
 ```
 
-Create a baseline with `npx vulnreach --json > b.json`, so CI fails only on new problems.
+### Accept a known risk
 
-### Accepting a risk
-
-List it in `.vulnreachignore`, by advisory or package, with an optional end date:
+List it in `.vulnreachignore` by advisory or package. After the optional date it counts again.
 
 ```
-GHSA-37g9-w4hg-h9qr  until 2027-03-01  # ws is dev-server only
+GHSA-37g9-w4hg-h9qr  until 2027-03-01  # ws only runs in the dev server
 minimatch                              # lint tooling only
 ```
 
-After the date, the finding counts again.
+## Options
 
-Set `GITHUB_TOKEN` (or log in with `gh`) to raise GitHub's rate limit.
+| Option | Description |
+|---|---|
+| `--json` | Machine-readable output |
+| `--sarif` | SARIF 2.1.0 output for code scanning |
+| `--fail-on <level>` | Exit with 1 on `called`, `imported` (default) or `none` |
+| `--baseline <file>` | Fail only on findings missing from an earlier `--json` result |
+| `--pm <name>` | `npm`, `pnpm`, `yarn` or `bun`, when a project has several lockfiles |
+| `--no-cache` | Skip the cache in `~/.cache/vulnreach` |
+
+Set `GITHUB_TOKEN`, or log in with `gh`, to raise GitHub's rate limit for advisory lookups.
 
 ## How it works
 
-1. **Vulnerabilities:** `npm audit` for npm projects. For pnpm, yarn and bun, the installed packages are checked against the same npm advisory database.
-2. **Is it loaded?** Follows `import` and `require` from your files through `node_modules`. Covers `.vue` and `.svelte` files and Nuxt or `unplugin-auto-import` auto-imports. Tests and build config are kept apart from app code; `.gitignore`d files are skipped.
-3. **Which functions are vulnerable?** Reads each advisory's fix commit and records the functions it changed. With no usable commit, it compares your installed version with the first fixed release (`npm diff`).
-4. **Are they called?** Builds a call graph with [Jelly](https://github.com/cs-au-dk/jelly), following calls through other packages.
+1. **Find vulnerabilities.** `npm audit` for npm projects. For pnpm, yarn and bun, the installed packages are checked against the same npm advisory database.
+2. **Check what's loaded.** Follows `import` and `require` from your files through `node_modules`, including Vue and Svelte files and Nuxt or `unplugin-auto-import` auto-imports. Tests and build config are kept apart from app code.
+3. **Find the vulnerable functions.** Reads the commit that fixed each advisory and records the functions it changed. Without a usable commit, it compares your installed version with the first fixed release.
+4. **Check the calls.** Builds a call graph with [Jelly](https://github.com/cs-au-dk/jelly) and follows calls through other packages to the vulnerable functions.
+
+Your code is only read, never run.
 
 ## Accuracy
 
-`npm run benchmark` runs 10 small projects where the right answer is known from the advisory:
+`npm run benchmark` checks 10 small projects whose correct answer is known from the advisory:
 
 | | Result |
 |---|---|
-| Vulnerable calls found | 6 of 6 |
-| False alarms on safe code | 2 of 4 (`semver.valid()`, `bodyParser.json()`) |
+| Vulnerable calls found | **6 of 6** |
+| False alarms on safe code | 2 of 4 |
 
-vulnreach leans toward reporting a call rather than missing one.
+vulnreach leans toward reporting a possible call rather than missing a real one. Check a CALLED path before acting on it.
 
-## Limits
+## Privacy
+
+Your source code never leaves your machine. vulnreach sends:
+
+- **Package names and versions** to the npm registry, as `npm audit` does
+- **Advisory IDs** to the GitHub API, and downloads public fix commits
+
+## Limitations
 
 - JavaScript and TypeScript only. Yarn Plug'n'Play needs `nodeLinker: node-modules`.
 - Nuxt auto-imports need a `.nuxt` folder (`npx nuxi prepare`).
-- The call graph is approximate: it can report calls that never happen, and it misses calls built at runtime.
-- If neither a fix commit nor a same-major version diff identifies the vulnerable functions, the advisory stays IMPORTED.
-- Call sites in files no other file imports are marked: they may be entry points or dead code.
+- The call graph is approximate. It can report calls that can't happen, and it misses calls built at runtime (`eval`, computed `require`).
+- If neither a fix commit nor a version diff identifies the vulnerable functions, the advisory stays IMPORTED.
+
+## Development
+
+```bash
+npm install
+npm test            # self-check on the bundled sample project
+npm run benchmark   # accuracy on known cases
+```
+
+Releases publish to npm from GitHub Actions with [provenance](https://docs.npmjs.com/generating-provenance-statements) when a `v*.*.*` tag is pushed.
 
 ## License
 
-MIT
+[MIT](LICENSE)

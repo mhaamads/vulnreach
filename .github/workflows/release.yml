@@ -1,5 +1,6 @@
 name: release
-# Push a tag like v0.5.0 to publish that version to npm, with provenance (proof it was built from this repo).
+# Push a tag like v0.5.0 to stage that version on npm with provenance (proof it was built from this repo),
+# then approve it on npmjs.com with 2FA to make it public.
 # One-time setup on npmjs.com: package vulnreach -> Settings -> Trusted Publisher -> GitHub Actions,
 # repository mhaamads/vulnreach, workflow release.yml. No npm token is stored anywhere.
 on:
@@ -24,7 +25,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
       - run: npm install -g npm@latest
-      - run: npm publish --provenance --access public
+      # Staged: the version goes live only after a maintainer approves it on npmjs.com with 2FA
+      - run: npm stage publish --provenance --access public
       - name: GitHub release from the CHANGELOG section
         env:
           GH_TOKEN: ${{ github.token }}

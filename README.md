@@ -165,7 +165,7 @@ npm test            # self-check on the bundled sample project
 npm run benchmark   # accuracy on known cases
 ```
 
-Releases publish to npm from GitHub Actions with [provenance](https://docs.npmjs.com/generating-provenance-statements) when a `v*.*.*` tag is pushed.
+Pushing a `v*.*.*` tag stages the release on npm from GitHub Actions with [provenance](https://docs.npmjs.com/generating-provenance-statements). It goes live only after a maintainer approves it with 2FA.
 
 ## License
 

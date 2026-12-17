@@ -3,7 +3,7 @@
 // -> Jelly call graph (does your code call them, directly or through other packages?)
 import { spawnSync, spawn } from 'node:child_process';
 import { readFileSync, readdirSync, existsSync, writeFileSync, mkdtempSync, rmSync, mkdirSync, symlinkSync, realpathSync } from 'node:fs';
-import { join, dirname, relative, extname, sep, resolve } from 'node:path';
+import { join, dirname, relative, extname, sep, resolve, parse as parsePath } from 'node:path';
 import { builtinModules, createRequire } from 'node:module';
 import { tmpdir, homedir } from 'node:os';
 import { parse } from '@babel/parser';
@@ -335,7 +335,12 @@ for (const v of vulns) {
   } else if (v.advisories.some((a) => a.targets?.length)) toAnalyze.push(v);
 }
 if (toAnalyze.length) {
-  const tmp = mkdtempSync(join(tmpdir(), 'vulnreach-'));
+  // Jelly needs your code and node_modules under one base folder; on Windows the temp folder can be on another
+  // drive (C: vs D:), so then the analysis copy goes in node_modules/.cache like other tools' caches
+  const sameDrive = parsePath(tmpdir()).root.toLowerCase() === parsePath(root).root.toLowerCase();
+  const tmpBase = sameDrive ? tmpdir() : join(root, 'node_modules', '.cache');
+  mkdirSync(tmpBase, { recursive: true });
+  const tmp = mkdtempSync(join(tmpBase, 'vulnreach-'));
   // Jelly reads JS/TS only, so analyze a mirror of your sources: .vue files become .vue.ts holding just their
   // <script> blocks, padded so line numbers stay the same. node_modules is linked, not copied.
   const mirror = join(realpathSync(tmp), 'src');
